@@ -1,0 +1,310 @@
+/* Wild Grounds: battle, catch, bring-home and Kenta's taming (battle teammate). Contract: docs/wild-swarm/CONTRACT.md.
+   A wild pet you face fights turn by turn on a small ink-ringed stage right there in the meadow. Worn down, it can be won
+   with a treat: stop the swing in the light three times in a row. A caught pet is not tamed yet: it walks home behind you,
+   through the village, to the training yard, where Kenta tames it. Only then does it join your pets (gainPet). */
+let W = null, T = null;
+const S = {b: null, c: null, camK: 0, camOn: 0, cp: null, cl: null, shake: 0, hud: null, tex: {}, fx: [], id: 0};
+const Q = {t: 0, w: [], tw: []};
+const api = {S, Q, fast: 1, force: null};   /* tests: WG.bt.fast speeds the battle clock, WG.bt.force = [true, false, ...] decides the next stops */
+
+/* ---------- clock: battle time runs on the game's frames, so slow frames never desync motion and turns ---------- */
+const wait = (s, b) => new Promise(ok => Q.w.push({at: Q.t + s, ok, b}));
+const tween = (d, f, b) => new Promise(ok => Q.tw.push({t0: Q.t, d: Math.max(0.001, d), f, ok, b}));
+function clock(dt) { Q.t += dt; for (let i = Q.tw.length - 1; i >= 0; i--) { const w = Q.tw[i], u = Math.min(1, (Q.t - w.t0) / w.d); try { w.f(u); } catch (e) { console.error('wgb tween', e); } if (u >= 1) { Q.tw.splice(i, 1); w.ok(); } } for (let i = Q.w.length - 1; i >= 0; i--) if (Q.t >= Q.w[i].at) { const w = Q.w[i]; Q.w.splice(i, 1); w.ok(); } }
+const drop = b => { Q.w = Q.w.filter(x => x.b !== b); Q.tw = Q.tw.filter(x => x.b !== b); };
+const ease = u => u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2, R = (a, b) => a + Math.random() * (b - a);
+
+/* ---------- types: fire beats nature, water beats fire, nature beats water; spirit is neutral ---------- */
+const TY = {fire: {c: '#ff9a5a', k: '火'}, water: {c: '#6cc8ff', k: '水'}, nature: {c: '#93e27c', k: '木'}, spirit: {c: '#c9a2ff', k: '霊'}};
+const BEATS = {fire: 'nature', water: 'fire', nature: 'water'};
+function typeOf(P) { const s = (P.key + ' ' + P.name).toLowerCase();
+  if (/ember|cinder|magma|ash |flame|fire|blaze/.test(s)) return 'fire'; if (/dew|tide|falls|frost|rain|river|wave|mist/.test(s)) return 'water'; if (/moss|thorn|leaf|bamboo|jade|spore|bloom|vine|panda|fern/.test(s)) return 'nature';
+  if (P.wildc === 'ember') return 'fire'; if (P.wildc === 'bamboo' || P.wildc === 'shroom') return 'nature';
+  return ({ember: 'fire', lantern: 'fire', wolf: 'water', ryu: 'water', fox: 'nature', kitsune: 'nature', qilin: 'nature'})[W.pbase(P)] || 'spirit'; }
+const eff = (a, d) => BEATS[a] === d ? 1.5 : BEATS[d] === a ? 0.67 : 1;
+
+/* ---------- stats and moves ---------- */
+function myStats(k) { const P = W.PK(k), L = W.plv(k).lv || 1, D = (W.save.pdr || {})[k] || {}, r = {atk: D.atk || 0, spd: D.spd || 0, spi: D.spi || 0};
+  return {k, P, lv: L, hp: 60 + L * 6, atk: (9 + L * 1.1) * (1 + 0.04 * r.atk), spd: 10 + L + r.spd * 1.5, dodge: 0.04 + 0.015 * r.spd, chg: 0.25 + 0.05 * r.spi, r, ty: typeOf(P)}; }
+function wildStats(k, lv) { const P = W.PK(k), r = W.rk(P), L = Math.max(1, Math.min(12, lv || 2 + r * 2 + Math.floor(Math.random() * 2)));
+  return {k, P, lv: L, hp: 50 + L * 7, atk: 5 + L * 0.9, spd: 6 + L * 1.1, dodge: 0.03 + 0.01 * r, ty: typeOf(P), r}; }
+const MV = {strike: {n: 'Strike', ic: '·', pow: 1, acc: 0.95}, heavy: {n: 'Heavy Blow', ic: '⚔', st: 'atk', pow: 1.45, acc: 0.8}, swift: {n: 'Swift Dash', ic: '💨', st: 'spd', pow: 0.8, acc: 1.2, first: 1},
+  spirit: {n: 'Spirit Burst', ic: '✦', st: 'spi', pow: 2.2, acc: 2, typed: 1, orb: 1}, skill: {n: '', ic: '★', pow: 1.9, acc: 0.97, typed: 1, orb: 3}};
+function myMoves(M) { const sk = W.save.skills && W.save.skills[M.k] && W.SKILL2[W.pbase(M.P)], D = ['heavy', 'swift', 'spirit'].sort((a, b) => M.r[MV[b].st] - M.r[MV[a].st]);
+  const L = ['strike', ...D.slice(0, sk ? 2 : 3)]; if (sk) L.push('skill'); return L.map(id => ({id, ...MV[id], n: id === 'skill' ? sk.name : MV[id].n})); }
+const WM = {fire: 'Ember Spit', water: 'Tide Slam', nature: 'Thorn Lash', spirit: 'Hex Wisp'};
+function wildPick(B) { const w = B.w; if (w.r >= 2 && !B.healed && B.hp[1] < B.max[1] * 0.45 && Math.random() < 0.5) return {id: 'heal', n: 'Licks its wounds'};
+  return Math.random() < 0.4 ? {id: 'typed', n: WM[w.ty], pow: 1.3, acc: 0.85, typed: 1, orb: 1} : {id: 'bite', n: 'Pounce', pow: 1, acc: 0.93}; }
+/* the catch meter: the old treat table's width and seconds per sweep (treat counts are gone: three stops for every pet) */
+const TM = {Common: [0.3, 1.7], Rare: [0.26, 1.55], Epic: [0.2, 1.35], Legendary: [0.17, 1.2], Mythic: [0.14, 1.05], Relic: [0.13, 1.0]};
+
+/* ---------- textures and little 3D effects ---------- */
+function canvasTex(w, h, f) { const c = document.createElement('canvas'); c.width = w; c.height = h; f(c.getContext('2d'), w, h); const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; return t; }
+function glowTex() { return S.tex.glow || (S.tex.glow = canvasTex(64, 64, (c, w) => { const g = c.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2); g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.35, 'rgba(255,255,255,.55)'); g.addColorStop(1, 'rgba(255,255,255,0)'); c.fillStyle = g; c.fillRect(0, 0, w, w); })); }
+function charTex(ch, col) { const key = ch + col; return S.tex[key] || (S.tex[key] = canvasTex(64, 64, (c, w, h) => { c.font = '54px "Caveat Brush", serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineWidth = 8; c.strokeStyle = 'rgba(16,10,28,.9)'; c.strokeText(ch, w / 2, h / 2 + 4); c.fillStyle = col; c.fillText(ch, w / 2, h / 2 + 4); })); }
+function inkTex() { return S.tex.ink || (S.tex.ink = canvasTex(256, 256, (c, w) => { const m = w / 2; c.translate(m, m); for (let k = 0; k < 3; k++) { c.beginPath(); for (let i = 0; i <= 64; i++) { const a = i / 64 * Math.PI * 2, r = 104 + Math.sin(a * 5 + k) * 4 + Math.sin(a * 13 + k * 2) * 3 - k * 5; c.lineTo(Math.cos(a) * r, Math.sin(a) * r); } c.lineWidth = 9 - k * 2.5; c.strokeStyle = ['rgba(30,14,48,.72)', 'rgba(170,120,255,.45)', 'rgba(255,214,140,.38)'][k]; c.stroke(); } const g = c.createRadialGradient(0, 0, 20, 0, 0, 110); g.addColorStop(0, 'rgba(20,10,34,.28)'); g.addColorStop(1, 'rgba(20,10,34,0)'); c.fillStyle = g; c.beginPath(); c.arc(0, 0, 110, 0, 7); c.fill(); })); }
+function splashTex() { return S.tex.spl || (S.tex.spl = canvasTex(256, 256, (c, w) => { const cols = ['#b07cff', '#ffd27a', '#5fe6d2', '#ff9ccc']; for (let i = 0; i < 34; i++) { const a = Math.random() * 7, r = i < 6 ? Math.random() * 30 : 40 + Math.random() * 80, s = i < 6 ? 26 + Math.random() * 18 : 4 + Math.random() * 13; c.fillStyle = cols[i % 4]; c.globalAlpha = 0.85; c.beginPath(); c.ellipse(w / 2 + Math.cos(a) * r, w / 2 + Math.sin(a) * r, s, s * R(0.6, 1), a, 0, 7); c.fill(); } c.globalAlpha = 1; c.strokeStyle = 'rgba(22,10,40,.8)'; c.lineWidth = 7; for (let i = 0; i < 9; i++) { const a = i / 9 * 7 + Math.random() * 0.4; c.beginPath(); c.moveTo(w / 2 + Math.cos(a) * 34, w / 2 + Math.sin(a) * 34); c.quadraticCurveTo(w / 2 + Math.cos(a + 0.2) * 70, w / 2 + Math.sin(a + 0.2) * 70, w / 2 + Math.cos(a) * 112, w / 2 + Math.sin(a) * 112); c.stroke(); } })); }
+function sprite(map, col, add, sc) { const s = new T.Sprite(new T.SpriteMaterial({map, color: col || 0xffffff, transparent: true, depthWrite: false, depthTest: !add, blending: add ? T.AdditiveBlending : T.NormalBlending, fog: false})); s.renderOrder = 11; if (sc) sc.add(s); return s; }
+/* a floating mark that works in both scenes (WG.mark only lives in the meadow) */
+function mark(x, y, z, ch, col, s, up) { const sp = sprite(charTex(ch, col || '#fff2a0'), 0xffffff, 0, W.scene()); sp.material.depthTest = false; sp.scale.setScalar(s || 0.7); sp.position.set(x, y, z); S.fx.push({sp, t: 0, d: 1.2, f(u) { sp.position.y += 0.012 * (up || 1); sp.material.opacity = 1 - u * u; }}); }
+function burst(x, y, z, kind) { const sc = W.scene(); if (kind === 'ink') { const sp = sprite(splashTex(), 0xffffff, 0, sc); sp.material.depthTest = false; sp.position.set(x, y, z); S.fx.push({sp, t: 0, d: 1.3, f(u) { sp.scale.setScalar(0.6 + ease(Math.min(1, u * 2.2)) * 2.6); sp.material.rotation = u * 0.4; sp.material.opacity = u < 0.55 ? 1 : 1 - (u - 0.55) / 0.45; }}); return; }
+  for (let i = 0; i < 7; i++) { const sp = sprite(glowTex(), kind === 'smoke' ? 0x8a8496 : 0xfff2c8, kind !== 'smoke', sc), a = i / 7 * 6.28, v = R(0.5, 1.1); sp.position.set(x, y + R(-0.1, 0.3), z); S.fx.push({sp, t: 0, d: kind === 'smoke' ? 1.3 : 0.7, f(u) { sp.position.x += Math.cos(a) * v * 0.02; sp.position.z += Math.sin(a) * v * 0.02; sp.position.y += 0.012; sp.scale.setScalar((kind === 'smoke' ? 0.8 : 0.35) + u * (kind === 'smoke' ? 1.8 : 0.5)); sp.material.opacity = (kind === 'smoke' ? 0.85 : 1) * (1 - u); }}); } }
+function fxTick(dt) { for (let i = S.fx.length - 1; i >= 0; i--) { const f = S.fx[i]; f.t += dt; const u = Math.min(1, f.t / f.d); f.f(u); if (u >= 1) { if (f.sp.parent) f.sp.parent.remove(f.sp); f.sp.material.dispose(); S.fx.splice(i, 1); } } }
+function treat(fish) { const g = new T.Group(), mats = []; const M = c => { const m = new T.MeshStandardMaterial({color: c, emissive: c, emissiveIntensity: 0.35, roughness: 0.6}); mats.push(m); return m; };
+  if (fish) { const b = new T.Mesh(new T.SphereGeometry(0.1, 12, 8), M(0x9fd8ff)); b.scale.set(1.7, 0.9, 0.55); const t = new T.Mesh(new T.ConeGeometry(0.08, 0.14, 8), M(0x6fb4ff)); t.rotation.z = Math.PI / 2; t.position.x = -0.22; g.add(b, t); }
+  else { const st = new T.Mesh(new T.CylinderGeometry(0.012, 0.012, 0.44, 5), M(0xd8b07a)); g.add(st); [0xffa8c8, 0xfff6e8, 0x9fe08a].forEach((c, i) => { const s = new T.Mesh(new T.SphereGeometry(0.085, 12, 8), M(c)); s.position.y = 0.1 - i * 0.12; g.add(s); }); }
+  g.userData.free = () => { g.traverse(o => { if (o.geometry) o.geometry.dispose(); }); mats.forEach(m => m.dispose()); }; return g; }
+
+/* ---------- the HUD: one root, a duel band on top and the move card at the bottom ---------- */
+const CSS = `#wgb-root{position:fixed;inset:0;z-index:72;pointer-events:none;font-family:"Caveat Brush",cursive;color:#f3ebff;opacity:0;transition:opacity .35s}#wgb-root.on{opacity:1}#wgb-root.hid{display:none}
+#wgb-root button{pointer-events:auto;font-family:"Caveat Brush",cursive;touch-action:manipulation;-webkit-tap-highlight-color:transparent;cursor:pointer}#wgb-root .x{display:none!important}
+.wgb-t{position:absolute;left:10px;right:10px;top:calc(env(safe-area-inset-top) + 10px);max-width:480px;margin:0 auto;display:grid;grid-template-columns:1fr 34px 1fr;gap:6px;align-items:center;padding:8px 10px;border-radius:18px;background:rgba(14,10,26,.84);border:1.5px solid rgba(255,226,170,.28);box-shadow:0 8px 24px rgba(0,0,0,.5);box-sizing:border-box}
+.wgb-s{min-width:0}.wgb-s.wd{text-align:right}.wgb-s b{display:block;font-size:19px;font-weight:400;line-height:1.05;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wgb-s em{display:block;font-style:normal;font-size:14px;line-height:1.1;opacity:.85;white-space:nowrap;overflow:hidden}.wgb-s em i{font-style:normal;display:inline-block;min-width:18px;padding:0 3px;border-radius:6px;background:rgba(255,255,255,.1);text-align:center;margin:0 3px}
+.wgb-bar{position:relative;height:11px;margin-top:3px;border-radius:6px;background:#22183a;box-shadow:inset 0 1px 3px rgba(0,0,0,.7);overflow:hidden}.wd .wgb-bar{transform:scaleX(-1)}
+.wgb-bar u{position:absolute;left:0;top:0;bottom:0;width:100%;border-radius:6px;background:linear-gradient(90deg,#5fe6b0,#c8ff9a);transition:width .45s}.wgb-bar u.lo{background:linear-gradient(90deg,#ff7a6a,#ffc46a)}
+.wgb-bar s{position:absolute;left:0;top:0;bottom:0;background:rgba(255,255,255,.5);transition:width .9s .25s}
+.wgb-sp{height:4px;margin-top:3px;border-radius:2px;background:#22183a;overflow:hidden}.wgb-sp u{display:block;height:100%;width:0;background:linear-gradient(90deg,#b07cff,#ffd27a);transition:width .4s}
+.wgb-vs{font-size:26px;text-align:center;color:#ffd9a0;text-shadow:0 0 10px rgba(255,190,110,.5)}
+.wgb-b{position:absolute;left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom) + 12px);max-width:480px;margin:0 auto;padding:10px;border-radius:22px;background:rgba(14,10,26,.88);border:1.5px solid rgba(255,226,170,.25);box-shadow:0 10px 30px rgba(0,0,0,.55);box-sizing:border-box}
+.wgb-log{margin:0 4px 8px;min-height:2.3em;font-size:19px;line-height:1.15;color:#f6eaff}
+.wgb-mv{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}.wgb-mv button{min-height:60px;min-width:0;padding:4px 3px;border-radius:14px;border:1.5px solid var(--c);background:linear-gradient(180deg,rgba(62,42,100,.96),rgba(26,18,44,.96));color:#f7f0ff;font-size:17px;line-height:1.02;word-break:break-word}
+.wgb-mv button small{display:block;font-size:13px;opacity:.78;margin-top:2px}.wgb-mv button:disabled{opacity:.38}.wgb-mv button:active:not(:disabled){transform:translateY(2px)}
+.wgb-r2{display:flex;gap:8px;margin-top:8px}.wgb-run{min-height:48px;min-width:76px;padding:0 14px;border-radius:24px;border:1.5px solid rgba(255,226,170,.35);background:rgba(255,255,255,.06);color:#e8dcff;font-size:19px}
+.wgb-tr,.wgb-go{flex:1;min-height:52px;border:0;border-radius:26px;background:linear-gradient(180deg,#fff3c9,#ffc46a);color:#2b1a0a;font-size:23px;box-shadow:0 4px 0 #a86a1e}.wgb-tr:active,.wgb-go:active{transform:translateY(3px);box-shadow:0 1px 0 #a86a1e}
+.wgb-tr{animation:wgbGlow 1.6s infinite}@keyframes wgbGlow{50%{box-shadow:0 4px 0 #a86a1e,0 0 22px rgba(255,210,120,.75)}}
+.wgb-ct canvas{display:block;width:100%;max-width:330px;height:auto;aspect-ratio:2/1;margin:0 auto}.wgb-pp{text-align:center;font-size:28px;letter-spacing:10px;color:#4a3a66;margin:-4px 0 6px}.wgb-pp i{font-style:normal}.wgb-pp i.on{color:#ff8fc0;text-shadow:0 0 10px rgba(255,140,190,.7)}
+.wgb-go{display:block;width:100%;min-height:58px;font-size:26px}
+.wgb-fs{display:flex;flex-wrap:wrap;gap:6px}.wgb-fs button{flex:1 1 30%;min-height:52px;min-width:0;padding:4px 6px;border-radius:14px;border:1.5px solid #6cc8ff;background:linear-gradient(180deg,rgba(30,60,96,.96),rgba(16,24,44,.96));color:#eaf6ff;font-size:17px;line-height:1.05}.wgb-fs button small{display:block;font-size:13px;opacity:.8}
+.wgb-fl{position:absolute;inset:0;overflow:hidden}.wgb-wp{position:absolute;top:0;left:0;width:180%;height:100%;transform:translateX(-89%);pointer-events:none}.wgb-n{position:absolute;left:0;top:0;font-size:34px;white-space:nowrap;text-shadow:0 0 2px #120a1e,0 2px 0 #120a1e,0 0 12px rgba(0,0,0,.8);animation:wgbUp 1.2s ease-out forwards}.wgb-n.sm{font-size:24px}
+@keyframes wgbUp{0%{transform:translate(-50%,-50%) scale(.5);opacity:0}15%{transform:translate(-50%,-90%) scale(1.15);opacity:1}100%{transform:translate(-50%,-250%) scale(1);opacity:0}}
+html body.vg-on>div#wgb-root{visibility:visible!important}body.wgb-on #vg-back,body.wgb-on #vg-joy,body.wgb-on #vg-hint,body.wgb-on #vwg-title,body.wgb-on #vg-act,body.wgb-on #vwg-sn{display:none!important}`;
+function hud() { if (S.hud) return S.hud; const d = document.createElement('div'); d.id = 'wgb-root'; d.className = 'hid';
+  const side = c => `<div class="wgb-s ${c}"><b></b><em></em><div class="wgb-bar"><s></s><u></u></div>${c === 'me' ? '<div class="wgb-sp"><u></u></div>' : ''}</div>`;
+  d.innerHTML = `<style>${CSS}</style><div class="wgb-fl"></div><svg class="wgb-wp" viewBox="0 0 140 100" preserveAspectRatio="none"><path fill="#120a1e" d="M24 0 L118 0 L121 9 L116 18 L123 30 L117 41 L124 55 L118 66 L122 79 L116 90 L120 100 L22 100 L26 88 L19 76 L25 63 L18 50 L24 38 L17 24 L23 12 Z"/><path fill="#7a4fc0" opacity=".55" d="M116 0 L121 9 L116 18 L123 30 L117 41 L124 55 L118 66 L122 79 L116 90 L120 100 L113 100 L117 90 L112 79 L116 66 L110 55 L114 41 L109 30 L113 18 L108 9 L112 0 Z"/></svg><div class="wgb-t">${side('me')}<div class="wgb-vs">対</div>${side('wd')}</div><div class="wgb-b"><p class="wgb-log"></p><div class="wgb-mv"></div><div class="wgb-r2"><button class="wgb-run" type="button">Run</button><button class="wgb-tr x" type="button">🍡 Throw a treat</button></div><div class="wgb-fs x"></div><div class="wgb-ct x"><canvas width="660" height="330"></canvas><div class="wgb-pp"><i>♥</i><i>♥</i><i>♥</i></div><button class="wgb-go" type="button">Stop!</button></div></div>`;
+  (W.$('vg-ui') || document.body).append(d); const q = s => d.querySelector(s), H = {d, wp: q('.wgb-wp'), log: q('.wgb-log'), mv: q('.wgb-mv'), r2: q('.wgb-r2'), run: q('.wgb-run'), tr: q('.wgb-tr'), fs: q('.wgb-fs'), ct: q('.wgb-ct'), cv: q('.wgb-ct canvas'), pp: [...d.querySelectorAll('.wgb-pp i')], fl: q('.wgb-fl'), sd: [q('.wgb-s.me'), q('.wgb-s.wd')]};
+  H.run.onclick = () => pick({kind: 'run'}); H.tr.onclick = () => pick({kind: 'treat'}); H.go = q('.wgb-go'); H.go.onclick = stopTap; H.cv.addEventListener('pointerdown', stopTap);
+  return S.hud = H; }
+const say = t => { const H = hud(); H.log.textContent = t; };
+function hudSide(B, i) { const H = hud(), e = H.sd[i], F = i ? B.w : B.m, ty = TY[F.ty]; e.querySelector('b').textContent = (i ? 'Wild ' : '') + F.P.name; e.querySelector('b').style.color = W.RARE[F.P.rare].c;
+  e.querySelector('em').innerHTML = 'Lv ' + F.lv + '<i style="color:' + ty.c + '">' + ty.k + '</i>' + Math.max(0, Math.ceil(B.hp[i])) + ' / ' + B.max[i]; const f = Math.max(0, B.hp[i] / B.max[i]), u = e.querySelector('u'), s = e.querySelector('s'); u.style.width = f * 100 + '%'; u.classList.toggle('lo', f < 0.36); s.style.width = f * 100 + '%';
+  if (!i) H.d.querySelector('.wgb-sp u').style.width = Math.min(1, B.ch) * 100 + '%'; }
+function hudMoves(B, on) { const H = hud(); H.mv.textContent = ''; for (const m of B.mv) { const b = document.createElement('button'); b.type = 'button'; const c = m.typed ? TY[B.m.ty].c : 'rgba(255,226,170,.45)'; b.style.setProperty('--c', c);
+    const sub = m.id === 'strike' ? 'steady' : m.id === 'heavy' ? (B.m.r.atk ? '⚔ power ' + B.m.r.atk : 'hits hard') : m.id === 'swift' ? '💨 first' : m.id === 'spirit' ? (B.ch >= 1 ? '✦ ready' : '✦ ' + Math.floor(B.ch * 100) + '%') : B.cd > 0 ? 'rest ' + B.cd : '★ ready';
+    b.innerHTML = m.n + '<small></small>'; b.querySelector('small').textContent = sub; b.disabled = !on || (m.id === 'spirit' && B.ch < 1) || (m.id === 'skill' && B.cd > 0); b.onclick = () => pick({kind: 'move', m}); H.mv.append(b); }
+  H.run.disabled = !on; H.tr.disabled = !on; H.tr.classList.toggle('x', !(B.hp[1] <= B.max[1] * 0.36)); }
+function hudMode(m) { const H = hud(); H.mv.classList.toggle('x', m !== 'moves'); H.r2.classList.toggle('x', m !== 'moves'); H.ct.classList.toggle('x', m !== 'catch'); H.fs.classList.toggle('x', m !== 'fish'); }
+function pick(x) { const B = S.b; if (!B || !B.pick) return; const f = B.pick; B.pick = null; W.sfx('tap', 0.4, 1.2); f(x); }
+const v3 = () => new T.Vector3(); let _p = null;
+function num(pos, text, col, sm) { const H = hud(), cv = W.renderer.domElement.getBoundingClientRect(); _p = _p || v3(); _p.copy(pos).project(W.cam()); if (_p.z > 1) return; const e = document.createElement('div'); e.className = 'wgb-n' + (sm ? ' sm' : ''); e.textContent = text; e.style.color = col;
+  e.style.left = Math.max(30, Math.min(innerWidth - 30, cv.left + (_p.x + 1) / 2 * cv.width)) + 'px'; e.style.top = (cv.top + (1 - _p.y) / 2 * cv.height) + 'px'; H.fl.append(e); setTimeout(() => e.remove(), 1300); }
+
+/* ---------- fighters: a group with a resting spot plus code motion (lunge, knockback, shake, hop, wiggle) ---------- */
+function fighter(g, p, at) { return {g, p, base: at.clone(), off: v3(), sh: 0, hop: 0, hopD: 1, hopH: 0, wg: 0, lean: 0, tilt: 0, mv: 0, lk: null, fl: null}; }
+function fTick(F, dt, other) { const g = F.g; g.position.copy(F.base).add(F.off); if (F.sh > 0) { F.sh -= dt; const a = Math.min(0.3, F.sh); g.position.x += R(-a, a); g.position.z += R(-a, a); }
+  if (F.hop > 0) { F.hop = Math.max(0, F.hop - dt); g.position.y += Math.sin((1 - F.hop / F.hopD) * Math.PI) * F.hopH; }
+  const L = F.lk || (other && other.g.position); if (L) W.face(g, L.x, L.z, dt * 2.5);
+  g.rotation.x = F.lean; g.rotation.z = F.tilt + (F.wg > 0 ? Math.sin(F.wg * 26) * 0.24 * Math.min(1, F.wg / 0.3) : 0); if (F.wg > 0) F.wg = Math.max(0, F.wg - dt);
+  if (F.fl) { F.fl.position.set(g.position.x, g.position.y + 0.55, g.position.z); F.fl.material.opacity = Math.max(0, F.fl.material.opacity - dt * 4.5); F.fl.visible = F.fl.material.opacity > 0.01; }
+  if (F.p) { W.motionTick(F.p, dt, F.mv); if (F.p.mixer) F.p.mixer.update(dt); } }
+const hop = (F, d, h) => { F.hop = F.hopD = d; F.hopH = h; };
+function flash(F) { if (!F.fl) F.fl = sprite(glowTex(), 0xffffff, 1, F.g.parent); F.fl.scale.setScalar(1.9); F.fl.material.opacity = 0.95; F.fl.visible = true; }
+async function lunge(B, Fa, Fd, fast) { const d = v3().subVectors(Fd.base, Fa.base), L = d.length(), go = Math.max(0, L - 0.95); d.normalize(); Fa.mv = 1; await tween(fast ? 0.13 : 0.22, u => Fa.off.copy(d).multiplyScalar(go * ease(u)), B.id); return () => { Fa.mv = 0.0; return tween(0.28, u => Fa.off.copy(d).multiplyScalar(go * (1 - ease(u))), B.id); }; }
+async function knock(B, F, dir, k) { F.sh = 0.22; const d = dir.clone().setY(0).normalize(); await tween(0.12, u => F.off.copy(d).multiplyScalar(0.45 * k * u), B.id); return tween(0.35, u => F.off.copy(d).multiplyScalar(0.45 * k * (1 - ease(u))), B.id); }
+async function orb(B, Fa, Fd, col, n) { const sc = W.scene(), all = []; for (let i = 0; i < n; i++) { const s = sprite(glowTex(), new T.Color(col), 1, sc); s.scale.setScalar(0.55); all.push(s); }
+  const a = Fa.g.position.clone().setY(0.6), b = Fd.base.clone().setY(0.55); W.sfx('cast', 0.35, n > 1 ? 1.15 : 1.3);
+  await tween(0.5 + n * 0.08, u => all.forEach((s, i) => { const v = Math.max(0, Math.min(1, (u * (1 + n * 0.25) - i * 0.25))); s.visible = v > 0 && v < 1; s.position.lerpVectors(a, b, v); s.position.y += Math.sin(v * Math.PI) * (0.6 + i * 0.25); s.position.x += Math.sin(v * 9 + i) * 0.12; }), B.id);
+  all.forEach(s => { sc.remove(s); s.material.dispose(); }); }
+
+/* ---------- the stage ---------- */
+const inMeadow = (x, z, k) => Math.hypot(x / 21.8, (z - 1) / 18.6) < (k || 0.86);
+const clear = (x, z, r) => !(W.cols || []).some(c => Math.hypot(c.x - x, c.z - z) < c.r + r);
+const inTall = (x, z) => (W.VWG.patches || []).some(([px, pz, rx, rz]) => Math.hypot((x - px) / (rx + 0.7), (z - pz) / (rz + 0.7)) < 1);
+/* the stage: the nearest open ground (out of the tall grass, clear of trees) where both pets and the camera fit */
+function stagePick(me, from) { const cn = !inMeadow(me.x, me.z, 0.95), inM = (x, z, k) => cn || inMeadow(x, z, k), tall = (x, z) => inTall(x, z), Y = new T.Vector3(0, 1, 0), u0 = v3().set(from.x - me.x, 0, from.z - me.z); if (u0.lengthSq() < 0.01) u0.set(1, 0, 0); u0.normalize(); let best = null, bs = 1e9;
+  for (const d of (cn ? [0, 1, 2, 3] : [0, 1.5, 3, 4.5, 6, 7.5, 9])) { for (let i = 0; i < (d ? 16 : 1); i++) { const a = i / 16 * 6.283, H = me.clone().add(v3().set(Math.cos(a) * d, 0, Math.sin(a) * d)); if (!inM(H.x, H.z, 0.84) || !clear(H.x, H.z, 0.6) || tall(H.x, H.z)) continue;
+      for (let j = 0; j < 16; j++) { const u = u0.clone().applyAxisAngle(Y, j / 16 * 6.283), sc = d + Math.min(j, 16 - j) * 0.08; if (sc >= bs) continue; let ok = true;
+        for (const k of cn ? [1.2, 2.2, 3.5, 4.2] : [1.35, 2.6, 4.4, 5.2]) { const x = H.x + u.x * k, z = H.z + u.z * k; if (!inM(x, z, 0.86) || !clear(x, z, cn ? 0.9 : 0.65) || tall(x, z)) { ok = false; break; } }
+        if (ok) { const ng = u.x < 0, nx = ng ? -u.z : u.z, nz = ng ? u.x : -u.x, cx = H.x - u.x + nx * 3, cz = H.z - u.z + nz * 3; if (!inM(cx, cz, 0.98) || !clear(cx, cz, 1.0) || !clear((cx + H.x) / 2 + u.x * 0.7, (cz + H.z) / 2 + u.z * 0.7, 0.7)) ok = false; } if (ok) { bs = sc; best = {H, u}; } } }
+    if (best) break; }
+  return Object.assign(best || {H: me.clone(), u: u0}, {cn}); }
+function camFor(B) { const H = B.H, u = B.u, n = B.n; if (B.cn) { B.cp0 = H.clone().addScaledVector(u, -0.4).addScaledVector(n, 2.2).setY(3.6); B.cl0 = H.clone().addScaledVector(u, 2.2).setY(0.3); } else { B.cp0 = H.clone().addScaledVector(u, -1.0).addScaledVector(n, 3.0).setY(2.5); B.cl0 = H.clone().addScaledVector(u, 2.8).setY(0.5); } S.cp.copy(B.cp0); S.cl.copy(B.cl0); }
+function camTick(dt) { const want = S.camOn ? 1 : 0; S.camK += Math.sign(want - S.camK) * Math.min(Math.abs(want - S.camK), dt / 0.8); if (S.camK <= 0 || W.where() !== 'wild') return;
+  const cam = W.cam(), k = ease(S.camK), g0 = cam.position.clone(), l0 = cam.getWorldDirection(v3()).multiplyScalar(10).add(g0);
+  const p = g0.lerp(S.cp, k), l = l0.lerp(S.cl, k); if (S.shake > 0) { S.shake = Math.max(0, S.shake - dt); const a = S.shake * 0.25; p.x += R(-a, a); p.y += R(-a, a); }
+  cam.position.copy(p); cam.lookAt(l); if (W.VWG.cam) W.VWG.cam.value.copy(p); }
+
+/* ---------- starting a battle ---------- */
+function canStart() { if (S.b || W.busy) return false; if (W.save.wgCarry) { W.toast('Your new friend still needs Kenta. Walk it home to the training yard first', '#ffd2b0'); W.sfx('tap', 0.4, 0.7); return false; } return true; }
+function meadowTame(h) { if (W.save.wgCarry) { canStart(); return true; } if (!h || !h.p || S.b || W.busy) return false; return start({k: h.k, h, x: h.p.g.position.x, z: h.p.g.position.z, src: 'meadow'}); }
+function myPetKey() { const s = W.save; if (s.pet && W.petObjs[s.pet]) return s.pet; const o = Object.keys(s.pets || {}).find(k => s.pets[k] > 0 && W.petObjs[k] && W.PK(k)); if (s.pet) W.needPet(s.pet); return o || (W.petObjs.fox ? 'fox' : null); }
+function proxy(k, at) { const g = new T.Group(), piv = new T.Group(); g.add(piv); g.position.copy(at); return {k, src: W.petObjs[k], g, piv, mode: 'none', wgb: 1}; }
+function start(spec) { if (!canStart() || W.where() !== 'wild') return false; const k = spec.k, P = W.PK(k); if (!P) return false;
+  const mk = myPetKey(); if (!mk) { W.toast('Your pet is still on its way…', '#ffd2b0'); return false; }
+  if (!spec.h && !spec.g && !W.petObjs[k]) { W.needPet(k); let n = 0; const tryIt = () => { if (S.b || W.where() !== 'wild') return; if (W.petObjs[k]) start(spec); else if (++n < 40) setTimeout(tryIt, 150); }; setTimeout(tryIt, 150); return true; }
+  const me = W.me(), B = {id: ++S.id, spec, k, src: spec.src || 'biome', h: spec.h || null, br: 0, ch: 0, cd: 0, dg: 0, healed: 0, turn: 0, hint: 0};
+  /* the wild one: a meadow pet keeps its own copy (the meadow sees a stand-in while we fight), a biome pet brings its group or gets one */
+  let wp = null, wg = spec.g || null, own = 0; if (B.h) { wp = B.h.p; wg = wp.g; B.h.p = proxy(k, wg.position); B.h.st = 'btl'; if (wp.tag) wp.tag.visible = false; }
+  else if (!wg) { wp = W.petMake(k); if (!wp) return false; wg = wp.g; wg.position.set(spec.x, 0, spec.z); W.scene().add(wg); own = 1; }
+  else if (spec.p) wp = spec.p;
+  if (!B.h) { B.ph = {k, st: 'btl', x: spec.x, z: spec.z, t: 0, p: proxy(k, wg.position), wgb: 1}; W.VWG.hid && W.VWG.hid.push(B.ph); }   /* a stand-in keeps the grass quiet: nothing else pops out mid-fight */
+  B.wp = wp; B.wg = wg; B.own = own; B.g0 = wg.position.clone();
+  /* your side: your pet steps off your heel (the meadow follows a stand-in meanwhile) */
+  const real = W.pet(); let mp = null; if (real && real.k === mk) { mp = real; W.VWG.pet = proxy(mk, real.g.position); W.VWG.pet.src = real.src; } else { mp = W.petMake(mk); if (!mp) { undoStart(B); return false; } mp.g.position.set(me.x - 1, 0, me.z); W.scene().add(mp.g); B.myOwn = 1; }
+  B.mp = mp; B.real = mp === real ? real : null; mp.piv.rotation.set(0, 0, 0); if (wp) wp.piv.rotation.set(0, 0, 0);
+  B.m = myStats(mk); B.w = wildStats(k, spec.lv); B.hp = [B.m.hp, B.w.hp]; B.max = [B.m.hp, B.w.hp]; B.mv = myMoves(B.m); if (B.h && B.h.wbr) { B.br = B.h.wbr; if (B.h.whp > 0) B.hp[1] = Math.min(B.max[1], B.h.whp); }   /* review: running away no longer resets the two breaks (or its HP) */
+  const sp = stagePick(me, wg.position); B.H = sp.H; B.u = sp.u; B.cn = sp.cn; B.n = new T.Vector3(B.u.z, 0, -B.u.x); if (B.n.z > 0) B.n.negate();
+  B.A = B.H.clone().addScaledVector(B.u, 1.4).addScaledVector(B.n, 0.3); B.Bw = B.H.clone().addScaledVector(B.u, B.cn ? 3.5 : 4.4); W.push && W.push(B.A, 0.3);
+  B.f = [fighter(mp.g, mp, mp.g.position), fighter(wg, wp, wg.position)]; B.f[0].base.y = 0; B.f[1].base.y = 0;
+  S.b = B; W.busy = 1; S.cp = S.cp || v3(); S.cl = S.cl || v3(); camFor(B);
+  const ring = new T.Mesh(new T.PlaneGeometry(6.6, 6.6), new T.MeshBasicMaterial({map: inkTex(), transparent: true, depthWrite: false, opacity: 0, fog: false})); ring.rotation.x = -Math.PI / 2; ring.position.copy(B.H).addScaledVector(B.u, B.cn ? 2.1 : 2.6).setY(0.04); ring.renderOrder = 1; W.scene().add(ring); B.ring = ring;
+  document.body.classList.add('wgb-on'); const H = hud(); H.d.classList.remove('hid'); requestAnimationFrame(() => H.d.classList.add('on')); hudMode('moves'); hudSide(B, 0); hudSide(B, 1); hudMoves(B, 0); say('');
+  run(B).catch(e => { console.error('wgb battle', e); end(B, 'ran'); }); return true; }
+function undoStart(B) { if (B.h) { B.h.p = B.wp; B.h.st = 'watch'; B.h.t = 0; if (B.wp && B.wp.tag) B.wp.tag.visible = true; } if (B.ph) { const L = W.VWG.hid || [], i = L.indexOf(B.ph); if (i >= 0) L.splice(i, 1); } if (B.own && B.wg.parent) B.wg.parent.remove(B.wg); }
+
+/* ---------- the fight ---------- */
+const nm = P => P.name;
+async function wipe(B, mid) { const e = hud().wp, X = v => { e.style.transform = 'translateX(' + v + '%)'; }; X(-89); await tween(0.32, u => X(-89 + 67 * ease(u)), B.id); mid(); await wait(0.16, B.id); await tween(0.38, u => X(-22 + 78 * ease(u)), B.id); X(-89); }
+async function run(B) { const id = B.id, F = B.f, wn = B.w.P.name, mn = nm(B.m.P), alive = () => S.b === B && !B.over;
+  W.sfx('tx_ink', 0.45, 0.9); W.buzz('MEDIUM'); if (B.spec.charge) { say('The wild ' + wn + ' charges at you!'); W.sfx('roar', 0.45, 0.9); }
+  /* an ink stroke sweeps the screen; behind it everyone takes their place on the stage */
+  await wipe(B, () => { const me = W.me(), o = W.VG.me.obj; me.copy(B.H); W.VG.yaw = o.rotation.y = Math.atan2(B.u.x, B.u.z); W.VG.snap = 1; F[0].base.copy(B.A); F[1].base.copy(B.Bw); F[0].g.rotation.y = Math.atan2(B.u.x, B.u.z); F[1].g.rotation.y = Math.atan2(-B.u.x, -B.u.z); S.camOn = 1; S.camK = 1; B.ring.material.opacity = 0.9; }); if (!alive()) return;
+  W.sfx('roar', 0.3, 1.25); hop(F[1], 0.5, 0.45); F[1].sh = 0.2; await wait(0.3, id); if (!alive()) return;
+  if (!B.spec.charge) say('The wild ' + wn + ' bristles. ' + mn + ' steps up.'); await wait(0.9, id); if (!alive()) return;
+  if (B.spec.charge) { await act(B, 1, {id: 'bite', n: 'Pounce', pow: 0.8, acc: 1}); if (!alive()) return; if (B.hp[0] <= 0) return lose(B); }
+  for (;;) { hudSide(B, 0); hudSide(B, 1); hudMoves(B, 1); hudMode('moves');
+    if (!B.hint && B.hp[1] <= B.max[1] * 0.36) { B.hint = 1; say('It is worn down. Now: throw a treat!'); W.sfx('chime', 0.4, 1.3); } else if (B.turn === 0) say('Pick a move for ' + mn + '.'); else if (!B.keep) say('What next?'); B.keep = 0;
+    const c = await new Promise(ok => { B.pick = ok; }); if (!alive()) return; hudMoves(B, 0); B.turn++;
+    if (c.kind === 'run') { say('You back away slowly. It watches you go.'); W.sfx('tap', 0.4, 0.8); await wait(0.9, id); return end(B, 'ran'); }
+    if (c.kind === 'treat') { const r = await catchIt(B); if (!alive()) return; if (r !== 'broke') return; await wait(0.3, id); await act(B, 1, wildPick(B)); if (!alive()) return; if (B.hp[0] <= 0) return lose(B); endTurn(B); continue; }
+    const m = c.m, wm = wildPick(B), first = m.first || B.m.spd >= B.w.spd + R(0, 4);
+    if (m.id === 'skill') B.cd = 4; if (m.id === 'spirit') B.ch = 0;
+    for (const s of first ? [0, 1] : [1, 0]) { await act(B, s, s ? wm : m); if (!alive()) return; if (B.hp[0] <= 0) return lose(B); await wait(0.25, id); }
+    endTurn(B); } }
+function endTurn(B) { B.ch = Math.min(1, B.ch + B.m.chg); if (B.cd > 0) B.cd--; }
+async function act(B, side, m) { const id = B.id, A = side ? B.w : B.m, D = side ? B.m : B.w, Fa = B.f[side], Fd = B.f[1 - side], wn = nm(B.w.P);
+  say(side ? 'Wild ' + wn + ': ' + m.n + '!' : m.n + '!'); B.keep = 0;
+  if (m.id === 'heal') { B.healed = 1; Fa.lean = 0.35; await wait(0.5, id); Fa.lean = 0; const n = Math.round(B.max[1] * 0.15); B.hp[1] = Math.min(B.max[1], B.hp[1] + n); num(Fa.g.position.clone().setY(1.2), '+' + n, '#9dffb0'); burst(Fa.g.position.x, 0.6, Fa.g.position.z, 'spark'); W.sfx('chime', 0.35, 0.9); hudSide(B, 1); await wait(0.5, id); return; }
+  const ty = m.typed ? A.ty : null, e = ty ? eff(ty, D.ty) : 1, col = ty ? TY[ty].c : '#fff2c8';
+  let acc = m.acc + (side ? 0 : 0.015 * B.m.r.atk * (m.id === 'heavy' ? 1 : 0)) - (side ? B.m.dodge + B.dg : D.dodge); if (side) B.dg = 0; const hit = Math.random() < acc;
+  let back = null; if (m.orb) { Fa.mv = 1; hop(Fa, 0.35, 0.25); await orb(B, Fa, Fd, col, m.orb); Fa.mv = 0; } else { W.sfx('strike', 0.4, m.id === 'swift' ? 1.3 : 1); back = await lunge(B, Fa, Fd, m.id === 'swift'); }
+  if (S.b !== B) return;
+  if (!hit) { const d = Fd.base.clone().sub(Fa.base).normalize(), sd = new T.Vector3(d.z, 0, -d.x); tween(0.35, u => Fd.off.copy(sd).multiplyScalar(Math.sin(u * Math.PI) * 0.7), id); num(Fd.g.position.clone().setY(1.25), 'Miss', '#e8e2ff', 1); W.sfx('tap', 0.4, 0.7); if (back) await back(); await wait(0.35, id); return; }
+  const pw = m.pow * (m.id === 'heavy' ? 1 + 0.04 * B.m.r.atk : m.id === 'swift' ? 1 + 0.04 * B.m.r.spd : m.id === 'spirit' ? 1 + 0.06 * B.m.r.spi : 1), dmg = Math.max(1, Math.round(A.atk * pw * e * R(0.85, 1.15)));
+  B.hp[1 - side] = Math.max(side ? 0 : 1, B.hp[1 - side] - dmg); flash(Fd); W.sfx(m.orb || m.id === 'heavy' ? 'hit2' : 'hit', 0.45, R(0.9, 1.1)); W.buzz(dmg > 14 ? 'HEAVY' : 'LIGHT'); S.shake = m.orb === 3 || m.id === 'spirit' || m.id === 'heavy' ? 0.35 : 0.15;
+  const top = Fd.g.position.clone().setY(1.25); num(top, String(dmg), side ? '#ff9a8a' : '#fff2c8'); if (e !== 1) setTimeout(() => num(top.clone().setY(0.75), e > 1 ? 'Strong!' : 'Weak…', e > 1 ? '#ffd27a' : '#a8b4d8', 1), 220);
+  if (m.id === 'swift') B.dg = 0.3 + 0.03 * B.m.r.spd; hudSide(B, 1 - side);
+  const kb = knock(B, Fd, Fd.base.clone().sub(Fa.base), m.orb === 3 || m.id === 'spirit' ? 1.5 : 1); if (back) await back(); await kb;
+  if (!side && B.hp[1] <= 1) { say('It sways on its feet, worn right out…'); B.keep = 1; await wait(0.6, id); } }
+async function lose(B) { const id = B.id, F = B.f[0]; say(nm(B.m.P) + ' is spent. It limps back to you.'); W.sfx('lost', 0.35, 1.1); F.tilt = 0.35; F.mv = 1;
+  const a = F.base.clone(), b = B.H.clone().addScaledVector(B.u, -0.6).addScaledVector(B.n, 0.9); await tween(1.4, u => F.base.lerpVectors(a, b, u), id); F.mv = 0; await wait(0.4, id); F.tilt = 0; return end(B, 'lost'); }
+
+/* ---------- the catch: a slow treat throw, a sniff, three stops in the light ---------- */
+function fishList() { if (W.fishList) { try { return W.fishList().slice(0, 5).map(f => ({s: f.species, nm: f.name, n: f.n, b: +f.bonus || 1, col: f.col})); } catch (e) { console.error('wgb fishList', e); } } const f = W.save.fish && W.save.fish.inv; if (!f) return [];
+  return Object.keys(f).filter(s => f[s] > 0).map(s => ({s, n: f[s], b: +(W.fishBonus ? W.fishBonus(s) : 1) || 1})).sort((a, b) => b.b - a.b).slice(0, 5); }
+const fishName = s => { const f = W.fishList && W.fishList().find(q => q.species === s); return (f && f.name) || s.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()); };
+async function chooseFish(B) { const L = fishList(); if (!L.length) return null; const H = hud(); H.fs.textContent = ''; say('Which treat?');
+  const add = (t, sub, v) => { const b = document.createElement('button'); b.type = 'button'; b.innerHTML = '<span></span><small></small>'; b.querySelector('span').textContent = t; b.querySelector('small').textContent = sub; b.onclick = () => pick(v); H.fs.append(b); };
+  add('🍡 Plain treat', 'as it is', {fish: null}); for (const f of L) add('🐟 ' + (f.nm || fishName(f.s)), '×' + f.n + (f.b > 1 ? ' · +' + Math.round((f.b - 1) * 100) + '% light' : ''), {fish: f.s}); hudMode('fish');
+  const c = await new Promise(ok => { B.pick = ok; }); return c.fish || null; }
+function meterDraw(m) { const cv = hud().cv, c = cv.getContext('2d'), w = cv.width, h = cv.height, cx = w / 2, cy = h - 22, r = h - 70, A = x => -Math.PI / 2 + x * 1.25; c.clearRect(0, 0, w, h);
+  c.lineCap = 'round'; c.lineWidth = 46; c.strokeStyle = '#1e1534'; c.beginPath(); c.arc(cx, cy, r, A(-1), A(1)); c.stroke(); c.lineWidth = 36; c.strokeStyle = '#33264f'; c.beginPath(); c.arc(cx, cy, r, A(-1), A(1)); c.stroke();
+  const zc = m.res ? m.zr : m.zc; c.lineWidth = 36; c.lineCap = 'butt'; c.shadowBlur = 18; c.shadowColor = m.res < 0 ? '#ff6a6a' : m.res > 0 ? '#ff8fc0' : '#ffd27a'; c.strokeStyle = m.res < 0 ? '#ff7a6a' : m.res > 0 ? '#ff9ccc' : (() => { const g = c.createLinearGradient(0, 0, w, 0); g.addColorStop(0, '#5fe6d2'); g.addColorStop(0.5, '#ffd27a'); g.addColorStop(1, '#5fe6d2'); return g; })();
+  c.beginPath(); c.arc(cx, cy, r, A(Math.max(-1, zc - m.hw)), A(Math.min(1, zc + m.hw))); c.stroke(); c.shadowBlur = 0;
+  const a = A(m.x), tx = cx + Math.cos(a) * (r + 30), ty = cy + Math.sin(a) * (r + 30); c.lineCap = 'round'; c.lineWidth = 12; c.strokeStyle = '#120a1e'; c.beginPath(); c.moveTo(cx, cy); c.lineTo(tx, ty); c.stroke(); c.lineWidth = 6; c.strokeStyle = '#fff6e8'; c.beginPath(); c.moveTo(cx, cy); c.lineTo(tx, ty); c.stroke();
+  c.fillStyle = '#ffa8c8'; c.strokeStyle = '#120a1e'; c.lineWidth = 5; c.beginPath(); c.arc(tx, ty, 16, 0, 7); c.fill(); c.stroke(); c.fillStyle = '#fff6e8'; c.beginPath(); c.arc(cx, cy, 14, 0, 7); c.fill(); c.stroke(); }
+function meterTick(B, dt) { const m = B.cm; if (!m) return; if (m.lock > 0) m.lock -= dt; else { m.ph += dt * Math.PI / m.per; if (m.res) { m.res = 0; } } m.x = Math.sin(m.ph); meterDraw(m); }
+function stopTap(ev) { if (ev && ev.preventDefault) ev.preventDefault(); const B = S.b, m = B && B.cm; if (!m || m.lock > 0 || !m.ok) return; let hit = Math.abs(m.x - m.zc) <= m.hw + 0.04; if (api.force && api.force.length) hit = !!api.force.shift();
+  const f = m.ok; m.ok = null; m.lock = 0.7; m.res = hit ? 1 : -1; m.zr = m.zc; f(hit); }
+async function catchIt(B) { const id = B.id, F = B.f[1], wn = B.w.P.name, H = hud(); const fish = await chooseFish(B); if (S.b !== B) return 'ran';
+  hudMode('none'); if (fish && W.fishUse) { try { W.fishUse(fish); } catch (e) { console.error('wgb fishUse', e); } }
+  const c = TM[B.w.P.rare] || TM.Rare, fb = fish ? Math.max(1, +W.fishBonus(fish) || 1) : 1, worn = B.hp[1] <= 1 ? 1.15 : 1;
+  /* the throw: slow and high, the camera rides along with it */
+  say(fish ? 'A ' + fishName(fish) + ', tossed soft and slow…' : 'A treat, tossed soft and slow…'); const t = treat(fish), sc = W.scene(); sc.add(t); B.trt = {t, fish}; const a = B.H.clone().setY(1.25).addScaledVector(B.u, 0.3), b = F.base.clone().addScaledVector(B.u, -0.5).setY(0.12), cp = S.cp.clone(), cl = S.cl.clone();
+  const cp2 = B.H.clone().addScaledVector(B.u, 0.3).addScaledVector(B.n, 1.6).setY(1.2); W.sfx('cast', 0.3, 0.7);
+  await tween(1.5, u => { const e = ease(u); t.position.lerpVectors(a, b, u); t.position.y += Math.sin(u * Math.PI) * 1.6; t.rotation.z = u * 7; t.rotation.y = u * 3; S.cl.lerpVectors(cl, t.position, 0.75); S.cp.lerpVectors(cp, cp2, e); }, id);
+  if (S.b !== B) return 'ran'; W.sfx('tap', 0.4, 1.5); t.rotation.set(0, 0, Math.PI / 2);
+  /* it sniffs */
+  F.lk = t.position; await tween(0.35, u => { F.lean = 0.4 * u; }, id); mark(F.g.position.x, 1.3, F.g.position.z, '…', '#fff2a0', 0.7); await wait(0.5, id); await tween(0.3, u => { F.lean = 0.4 * (1 - u); }, id); if (S.b !== B) return 'ran';
+  say('It sniffs… Stop the swing in the light, three times!'); H.pp.forEach(e => e.classList.remove('on'));
+  const m = B.cm = {x: 0, ph: R(0, 6), per: c[1] * Math.sqrt(fb), hw: Math.min(0.6, c[0] * fb * worn), zc: R(-0.7, 0.7), lock: 0.4, res: 0, ok: null}; hudMode('catch');
+  let got = 0; for (; got < 3; got++) { const hit = await new Promise(ok => { m.ok = ok; }); if (S.b !== B) return 'ran';
+    if (!hit) break; H.pp[got].classList.add('on'); F.wg = 0.55; W.sfx('chime', 0.4, 1 + got * 0.12); W.buzz(got === 2 ? 'HEAVY' : 'LIGHT'); mark(F.g.position.x + R(-0.3, 0.3), 1.2, F.g.position.z, '♥', '#ff8fc0', 0.6);
+    if (got < 2) { say(['It wiggles…', 'It wiggles again…'][got]); m.zc = R(-0.75, 0.75); m.per *= 0.92; } }
+  await wait(0.5, id); B.cm = null; hudMode('none'); sc.remove(t); t.userData.free(); B.trt = null; F.lk = null; S.cp.copy(B.cp0); S.cl.copy(B.cl0); if (S.b !== B) return 'ran';
+  if (got >= 3) { const p = F.g.position; burst(p.x, 0.75, p.z, 'ink'); burst(p.x, 0.7, p.z, 'spark'); for (let i = 0; i < 5; i++) setTimeout(() => mark(p.x + R(-0.7, 0.7), R(0.9, 1.6), p.z + R(-0.4, 0.4), '♥', '#ff8fc0', 0.6), i * 120);
+    W.sfx('seal', 0.45, 1.2); setTimeout(() => W.sfx('win', 0.35, 1.1), 250); W.buzz('HEAVY'); hop(F, 0.5, 0.45); say(wn + ' is yours to bring home!'); await wait(1.6, id); end(B, 'caught'); return 'caught'; }
+  B.br++; W.sfx('hit', 0.4, 0.8); W.buzz('MEDIUM'); F.sh = 0.3; hop(F, 0.45, 0.5); num(F.g.position.clone().setY(1.3), 'Broke free!', '#ffb08a', 1); burst(b.x, 0.3, b.z, 'spark');
+  if (B.br >= 2) { say('It slips away into the night…'); await wait(0.6, id); const p = F.g.position; burst(p.x, 0.4, p.z, 'smoke'); W.sfx('lost', 0.3, 1.4); await tween(0.45, u => F.g.scale.setScalar(Math.max(0.001, 1 - u)), id); F.g.visible = false; await wait(0.8, id); end(B, 'fled'); return 'fled'; }
+  B.hp[1] = Math.min(B.max[1], B.hp[1] + Math.round(B.max[1] * 0.08)); hudSide(B, 1); say('It broke free! One more break and it is gone for the night.'); B.keep = 1; await wait(0.9, id); return 'broke'; }
+
+/* ---------- the end of a fight ---------- */
+/* WG.spot can throw for a corner pet when every patch of its corner is taken (index.html vwgSpot: P is empty): fall back to its own patch */
+function safeSpot(h) { try { const s = W.spot(h.pi); if (s && isFinite(s.x)) return s; } catch (e) { /* below */ } const P = (W.VWG.patches || [])[h.pi]; return P ? {x: P[0], z: P[1], pi: h.pi} : {x: h.x, z: h.z, pi: h.pi}; }
+function watchGuard() { for (const h of W.wild()) { if (h.st !== 'watch' || !h.p || h.p.wgb || h.t < 6.8 || !h.bio) continue; let ok = 1; try { W.spot(h.pi); } catch (e) { ok = 0; } if (!ok) { const s = safeSpot(h); h.tx = s.x; h.tz = s.z; h.npi = s.pi; h.st = 'run'; h.t = 0; } } }   /* the same crash when a corner pet tires of watching you: send it home first */
+function end(B, res) { if (B.over) return; B.over = 1; drop(B.id); if (B.trt) { const {t, fish} = B.trt; B.trt = null; if (t.parent) t.parent.remove(t); if (t.userData.free) t.userData.free(); const I = W.save.fish && W.save.fish.inv; if (fish && I) { I[fish] = (I[fish] || 0) + 1; W.persist(); } }   /* review: a throw cut short left the treat in the meadow and ate the fish */ const L = W.VWG.hid || [];
+  /* your pet back on your heel */
+  if (B.real) { if (W.VWG.pet && W.VWG.pet.wgb) { if (W.VWG.pet.g.parent) W.VWG.pet.g.parent.remove(W.VWG.pet.g); W.VWG.pet = B.real; } B.real.g.rotation.x = B.real.g.rotation.z = 0; }
+  else if (B.myOwn && B.mp.g.parent) B.mp.g.parent.remove(B.mp.g);
+  const wp = B.wp, wg = B.wg; wg.rotation.x = wg.rotation.z = 0; if (B.f[1].fl) { B.f[1].fl.parent && B.f[1].fl.parent.remove(B.f[1].fl); B.f[1].fl.material.dispose(); } if (B.f[0].fl) { B.f[0].fl.parent && B.f[0].fl.parent.remove(B.f[0].fl); B.f[0].fl.material.dispose(); }
+  if (B.ph) { const i = L.indexOf(B.ph); if (i >= 0) L.splice(i, 1); }
+  if (B.h) { const h = B.h; if (res === 'caught' || res === 'fled') { const i = L.indexOf(h); if (i >= 0) L.splice(i, 1); h.p = null; } else { h.p = wp; wg.position.y = 0; if (wp.tag) wp.tag.visible = true; if (res === 'lost') { const s = safeSpot(h); h.tx = s.x; h.tz = s.z; h.npi = s.pi; h.st = 'run'; h.t = 0; } else { h.st = 'watch'; h.t = 2.5; } if (res === 'ran') { h.wbr = B.br; h.whp = B.hp[1]; } } }
+  if (res === 'fled') { wg.visible = false; wg.scale.setScalar(1); const F = W.save.wgFled, d = W.nightKey ? W.nightKey() : W.dayKey(new Date()); W.save.wgFled = F && F.d === d && Array.isArray(F.k) ? F : {d, k: []}; if (!W.save.wgFled.k.includes(B.k)) W.save.wgFled.k.push(B.k); if (wg.parent && (B.h || B.own)) wg.parent.remove(wg); W.persist(); W.toast('It fled for the night. Try again tomorrow', '#cfc4ff'); }
+  else if (res === 'caught') { let p = wp; if (!B.h && !B.own) { wg.visible = false; p = null; } if (p && p.tag) p.tag.visible = false; W.save.wgCarry = {k: B.k, at: 'wild'}; const ups = W.addPetXp(B.m.k, 12); W.persist(); carryStart(B.k, p);
+    W.toast('Caught! Walk it home to Kenta at the training yard' + (ups ? ' · ' + nm(B.m.P) + ' grew!' : ''), '#ffd6ec'); }
+  else if (res === 'lost') W.toast('No harm done. Shake it off and try again', '#ffd2b0');
+  if (res === 'ran' || res === 'lost') wg.visible = true;
+  B.ring.material.dispose(); B.ring.geometry.dispose(); if (B.ring.parent) B.ring.parent.remove(B.ring);
+  S.b = null; W.busy = 0; S.camOn = 0; document.body.classList.remove('wgb-on'); const H = hud(); H.d.classList.remove('on'); setTimeout(() => { if (!S.b) H.d.classList.add('hid'); }, 400); hudMode('moves');
+  if (B.spec.onEnd) { try { B.spec.onEnd(res); } catch (e) { console.error('wgb onEnd', e); } } }
+
+/* ---------- bring it home: it follows you out of the meadow, through the village, to Kenta at the yard ---------- */
+function carryStart(k, p) { S.c = {k, p: p || null, st: 'follow', t: 0}; if (p) p.mv = 0; }
+function kenta() { const L = W.VG.npcs || []; return L.find(n => n.k === 'trainer' && n.g); }
+function gate() { const y = W.yard(); if (!y) return null; return y.g.localToWorld(new T.Vector3(0, 0, 4.9)); }
+function follower(sc, at) { const C = S.c; if (C.p && C.p.g.parent !== sc) { if (C.p.g.parent) C.p.g.parent.remove(C.p.g); sc.add(C.p.g); if (at) C.p.g.position.copy(at); } if (C.p) return C.p;
+  if (!W.petObjs[C.k]) { W.needPet(C.k); return null; } const p = W.petMake(C.k); if (!p) return null; C.p = p; p.g.position.copy(at || W.me()); p.g.position.y = 0; sc.add(p.g); return p; }
+function walkTo(p, x, z, dt, sp) { const g = p.g, dx = x - g.position.x, dz = z - g.position.z, L = Math.hypot(dx, dz); let mv = 0; if (L > 0.35) { const v = Math.min(sp, L * 2.4) * dt; g.position.x += dx / L * v; g.position.z += dz / L * v; W.face(g, x, z, dt * 1.4); mv = 1; } if (L > 16) g.position.set(x, 0, z); return mv; }
+function carryTick(dt, where) { const sv = W.save.wgCarry; if (!sv) { if (!S.c) return; if (S.c.st === 'kenta') return kTick(dt); if (S.c.st === 'home') return homeTick(dt, where); return carryDrop(); }
+  if (!S.c || S.c.k !== sv.k) S.c = {k: sv.k, p: null, st: 'follow', t: 0}; const C = S.c; if (C.st === 'kenta') return kTick(dt);
+  const me = W.me(); let sc = null, at = me.clone().add(new T.Vector3(-1.2, 0, 0.8)); if (where === 'wild' && (sv.at === 'wild' || sv.at === 'walk')) { sc = W.VWG.sc; if (sv.at !== 'wild') { sv.at = 'wild'; W.persist(); } }
+  else if (where === 'village') { sc = W.VG.sc; if (sv.at === 'wild') { sv.at = 'walk'; W.persist(); } if (sv.at === 'gate') at = gate(); }
+  if (!sc || (sv.at === 'gate' && !at)) { if (C.p && C.p.g.parent && C.p.g.parent !== (sv.at === 'gate' ? W.VG.sc : null)) C.p.g.parent.remove(C.p.g); return; }
+  const p = follower(sc, C.p && C.p.g.parent === sc ? null : at); if (!p) return; let mv = 0;
+  if (sv.at === 'gate') { const g = gate(); mv = walkTo(p, g.x, g.z, dt, 2.5); if (!mv) W.face(p.g, me.x, me.z, dt); C.t += dt; if (C.t > 3) { C.t = 0; mark(p.g.position.x, 1.35, p.g.position.z, '?', '#fff2a0', 0.6); } if (Math.hypot(me.x - p.g.position.x, me.z - p.g.position.z) < 3.2) kStart(); }
+  else { const o = W.VG.me.obj, s = Math.sin(o.rotation.y), c = Math.cos(o.rotation.y), tx = me.x - s * 1.9 + c * 0.7, tz = me.z - c * 1.9 - s * 0.7; mv = walkTo(p, tx, tz, dt, 6); if (!mv) W.face(p.g, me.x, me.z, dt); if (where === 'wild' && W.push) W.push(p.g.position, 0.3);
+    if (where === 'village') { const y = W.yard(); if (y && Math.hypot(me.x - y.x, me.z - y.z) < 6.5) kStart(); } }
+  W.motionTick(p, dt, mv); if (p.mixer) p.mixer.update(dt); }
+function carryDrop() { const C = S.c; if (C && C.p && C.p.g.parent) C.p.g.parent.remove(C.p.g); S.c = null; }
+function kStart() { const C = S.c; if (!C || !C.p || C.st === 'kenta') return; C.st = 'kenta'; C.t = 0; C.ph = 0; W.busy = 'kenta'; const n = kenta(), P = W.PK(C.k); C.n = n; W.sfx('chime', 0.35, 1.1);
+  if (n) { const t = 'A wild ' + nm(P) + ', hm? Easy now… easy.'; W.vnSay(n, t); n.gest = 'talk'; n.talkT = 2.4; if (n.acts && n.acts.talk) n.acts.talk.time = 0; } else W.toast('Kenta comes over to meet your ' + P.name, '#d8ffc8'); }
+function kTick(dt) { const C = S.c, p = C.p; if (!p || W.where() !== 'village') { C.st = C.ph < 2 ? 'follow' : 'home'; if (W.busy === 'kenta') W.busy = 0; return; } C.t += dt; const n = C.n, me = W.me(); let mv = 0;
+  const kp = n && n.g ? n.g.position : W.yard() || me, dx = me.x - kp.x, dz = me.z - kp.z, dl = Math.hypot(dx, dz) || 1, tx = kp.x + dx / dl * 1.15, tz = kp.z + dz / dl * 1.15;
+  if (C.ph === 0) { mv = walkTo(p, tx, tz, dt, 3); if (!mv || C.t > 4) { C.ph = 1; C.t = 0; } }
+  else if (C.ph === 1) { W.face(p.g, kp.x, kp.z, dt * 2); if (C.t > 0.6 && !C.h1) { C.h1 = 1; C.hp = 0.45; mark(p.g.position.x, 1.2, p.g.position.z, '✦', '#fff6c8', 0.6); W.sfx('tap', 0.4, 1.5); } if (C.t > 1.5 && !C.h2) { C.h2 = 1; C.hp = 0.45; for (let i = 0; i < 3; i++) mark(p.g.position.x + R(-0.4, 0.4), R(0.9, 1.4), p.g.position.z + R(-0.3, 0.3), '♥', '#ff8fc0', 0.55); W.sfx('chime', 0.35, 1.25); }
+    if (C.t > 2.6) { C.ph = 2; C.t = 0; tameDone(); } }
+  else { W.face(p.g, me.x, me.z, dt * 2); if (C.t > 1.2) { C.st = 'home'; C.t = 0; if (W.busy === 'kenta') W.busy = 0; } }
+  if (C.hp > 0) { C.hp = Math.max(0, C.hp - dt); p.g.position.y = Math.sin((1 - C.hp / 0.45) * Math.PI) * 0.4; } else p.g.position.y = 0; W.motionTick(p, dt, mv); if (p.mixer) p.mixer.update(dt); }
+function tameDone() { const C = S.c, k = C.k, P = W.PK(k), n = C.n, p = C.p.g.position; for (let i = 0; i < 6; i++) mark(p.x + R(-0.7, 0.7), R(0.8, 1.7), p.z + R(-0.4, 0.4), i % 2 ? '♥' : '✦', i % 2 ? '#ff8fc0' : '#fff6c8', 0.6); burst(p.x, 0.6, p.z, 'spark');
+  if (n) { const t = 'There. It trusts you now. Be good to it.'; setTimeout(() => { W.vnSay(n, t); n.gest = 'cheer'; n.talkT = 2.6; if (n.acts && n.acts.cheer) n.acts.cheer.time = 0; }, 300); }
+  delete W.save.wgCarry; const D = W.wildDay(); if (!D.t.includes(k)) D.t.push(k); W.gainPet(k, 'Tamed by Kenta'); W.persist(); W.sfx('win', 0.35, 1.15); W.toast('Kenta tamed your ' + P.name + '!', W.RARE[P.rare].c); }
+function homeTick(dt, where) { const C = S.c; if (where !== 'village' || !C.p || !C.p.g.parent) { carryDrop(); return; } C.t += dt; const y = W.yard(); if (!y) return; if (!C.wx || C.t > C.wn) { C.t = 0; C.wn = R(3, 6); const a = R(0, 6.28); C.wx = y.x + Math.cos(a) * 2.2; C.wz = y.z + Math.sin(a) * 2.2; }
+  const mv = walkTo(C.p, C.wx, C.wz, dt, 1.6); W.motionTick(C.p, dt, mv); if (C.p.mixer) C.p.mixer.update(dt); }
+
+/* ---------- some wild ones don't wait to be picked: they spot you and charge ---------- */
+function chargeTick() { if (S.b || W.busy || W.save.wgCarry) return; for (const h of W.wild()) { if (h.st !== 'watch' || !h.p || h.wgbC === h.p) continue; h.wgbC = h.p; const P = W.PK(h.k), r = W.rk(P), night = W.shift() === 'night';
+  const odds = r >= 2 ? (night ? 0.55 : 0.4) : r >= 1 ? 0.12 : 0; if (Math.random() >= odds) continue; const me = W.me(), g = h.p.g.position; mark(g.x, 1.4, g.z, '!', '#ff8a6a', 0.9); W.sfx('roar', 0.4, 1.1); W.buzz('MEDIUM');
+  const id = ++S.id, hh = h; tween(0.7, () => {}, -id).then(() => { if (hh.st === 'watch' && hh.p && !S.b && !W.busy && W.where() === 'wild' && Math.hypot(me.x - hh.p.g.position.x, me.z - hh.p.g.position.z) < 9) start({k: hh.k, h: hh, x: hh.p.g.position.x, z: hh.p.g.position.z, src: 'meadow', charge: 1}); }); return; } }
+
+/* ---------- wiring ---------- */
+function abort() { const B = S.b; if (B) end(B, 'ran'); S.camK = 0; S.camOn = 0; for (const f of S.fx) { if (f.sp.parent) f.sp.parent.remove(f.sp); f.sp.material.dispose(); } S.fx.length = 0; }
+function tick(dt0) { const dt = dt0 * (api.fast || 1), wh = W.where(); clock(dt); if (S.b) { const B = S.b; fTick(B.f[0], dt, B.f[1]); fTick(B.f[1], dt, B.f[0]); meterTick(B, dt); if (B.h && B.h.p && B.h.p.wgb) B.h.p.g.position.copy(B.f[1].g.position); if (W.VWG.pet && W.VWG.pet.wgb) W.VWG.pet.g.position.copy(B.f[0].g.position); }
+  fxTick(dt); carryTick(dt, wh); if (wh === 'wild') { chargeTick(); watchGuard(); } camTick(dt0); }
+export function init(WG) { W = WG; T = WG.THREE; WG.bt = api;
+  WG.tame = h => meadowTame(h); WG.battle = spec => !!(spec && spec.k) && start(spec); WG.carrying = () => (WG.save.wgCarry && WG.save.wgCarry.k) || null;
+  const C = WG.save.wgCarry; if (C && (typeof C !== 'object' || !C.k || !WG.PK(C.k))) delete WG.save.wgCarry; else if (C && C.at !== 'gate') { C.at = 'gate'; WG.persist(); }   /* a restart: it waits at the yard gate */
+  WG.onUpdate(tick); WG.on('leave', abort);
+  WG.on('back', () => { const c = WG.save.wgCarry; if (c && c.at === 'gate') setTimeout(() => { if (WG.save.wgCarry && WG.where() === 'village') WG.toast('Your new ' + ((WG.PK(c.k) || {}).name || 'friend') + ' waits for you at the training yard gate', '#ffd6ec'); }, 1500); });   /* review: say where it waits after a run */
+  WG.on('away', () => { abort(); const c = WG.save.wgCarry; if (c && c.at !== 'gate') { c.at = 'gate'; WG.persist(); } if (S.c && S.c.st !== 'kenta') carryDrop(); });
+  WG.on('village', () => { const c = WG.save.wgCarry; if (c && c.at === 'wild') { c.at = 'walk'; WG.persist(); if (S.c && S.c.p) { follower(WG.VG.sc, WG.me().clone().add(new T.Vector3(-1.3, 0, 0.9))); WG.toast('Your new friend follows you home. Find Kenta at the training yard', '#ffd6ec'); } } if (S.c && S.c.st === 'home') carryDrop(); });
+  WG.on('enter', () => { if (S.c && S.c.st === 'home') carryDrop(); }); }

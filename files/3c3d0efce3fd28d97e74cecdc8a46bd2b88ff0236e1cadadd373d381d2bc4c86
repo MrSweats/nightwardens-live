@@ -1,0 +1,416 @@
+/* Wild Grounds swarm: fishing. A rod, a tap-timed cast and reel at the ponds, fish by rarity, a catch log, fish as taming treats.
+   Contract: docs/wild-swarm/CONTRACT.md. Owns save.fish = {inv: {species: n}, log: {species: {n, big, t}}} (made on the first catch). */
+let W = null, T = null;
+
+/* rarities: weight in the bite roll, treat bonus for the catch meter, colour */
+const RAR = {Common: {i: 0, w: 60, b: 1.15, c: '#b9c1d6'}, Uncommon: {i: 1, w: 28, b: 1.22, c: '#8fe07a'}, Rare: {i: 2, w: 10, b: 1.3, c: '#4fb0ff'},
+  Epic: {i: 3, w: 4, b: 1.45, c: '#b46bff'}, Legendary: {i: 4, w: 1.5, b: 1.7, c: '#ffc94a'}};
+/* species: p = ponds, s = shifts (empty = any time), c = colour, g = glow, tip = where to look (shown in the log until caught) */
+const FISH = [
+  {k: 'minnow', n: 'Firefly Minnow', r: 'Common', cm: [4, 9], p: 'moon bamboo falls', c: 0xa8e070, g: 0x3a8a10, tip: 'Any pond'},
+  {k: 'loach', n: 'Ink Loach', r: 'Common', cm: [8, 18], p: 'moon bamboo falls', c: 0x4a5068, tip: 'Any pond'},
+  {k: 'shiner', n: 'Lily Shiner', r: 'Common', cm: [6, 12], p: 'moon', c: 0xdfe8f4, tip: 'The moon pool'},
+  {k: 'koi', n: 'Pond Koi', r: 'Uncommon', cm: [25, 60], p: 'moon bamboo', c: 0xff7a3a, tip: 'Moon pool or bamboo pond'},
+  {k: 'sakura', n: 'Sakura Trout', r: 'Uncommon', cm: [20, 45], p: 'moon bamboo falls', s: 'dawn dusk', c: 0xffa6c8, tip: 'Any pond, at dawn or dusk'},
+  {k: 'eel', n: 'Bamboo Eel', r: 'Uncommon', cm: [40, 90], p: 'bamboo', c: 0x7a9a40, eel: 1, tip: 'The bamboo pond'},
+  {k: 'mooncarp', n: 'Moon Carp', r: 'Rare', cm: [35, 70], p: 'moon', s: 'night', c: 0xe8ecff, g: 0x5058a0, tip: 'The moon pool, at night'},
+  {k: 'goby', n: 'Lantern Goby', r: 'Rare', cm: [10, 20], p: 'bamboo falls', s: 'dusk night', c: 0xffb04a, g: 0xa05010, tip: 'Bamboo pond or waterfall, after sunset'},
+  {k: 'ayu', n: 'Jade Ayu', r: 'Rare', cm: [15, 30], p: 'falls', s: 'dawn day', c: 0x5fd8a0, g: 0x10402a, tip: 'The waterfall, by day'},
+  {k: 'catfish', n: 'Ghost Catfish', r: 'Epic', cm: [50, 120], p: 'falls', s: 'night', c: 0xc8d8ea, g: 0x405a80, tip: 'The waterfall, at night'},
+  {k: 'ryujin', n: 'Ryujin Koi', r: 'Legendary', cm: [70, 140], p: 'falls', s: 'night', c: 0xffd24a, g: 0xa03010, tip: 'The waterfall, deep in the night'}];
+const FK = {}; for (const f of FISH) FK[f.k] = f;
+/* the fight, by rarity index: seconds between pulls, pull length, how hard it pulls, reel speed, bite window */
+const FT = {gap: [3.0, 2.6, 2.2, 1.9, 1.6], len: [0.9, 1.0, 1.15, 1.3, 1.5], pow: [0.55, 0.7, 0.85, 1.0, 1.2], reel: [0.2, 0.17, 0.15, 0.13, 0.11], bite: [1.0, 0.9, 0.8, 0.72, 0.62]};
+const LN = 18;
+const PN = {moon: 'in the moon pool', bamboo: 'in the bamboo pond', falls: 'at the waterfall'};
+
+/* F: everything about the current fishing trip. st: off, aim, fly, wait, bite, reel, land, show, back */
+const F = {st: 'off', t: 0, ck: 0, pitch: 1.2, bend: 0, hold: 0, n: 0, ptr: new Set()};
+export const _t = {F, FISH, pick: (id, sh, nice) => pick(id, sh, nice), pondAt: me => pondAt(me)};   /* for tests */
+
+export function init(WG) {
+  W = WG; T = WG.THREE;
+  WG.addAct(me => { if (W.busy || F.st !== 'off' || W.where() !== 'wild') return null; const q = pondAt(me); return q ? {label: 'Fish ' + (PN[q.p.id] || 'here'), run: () => start(q)} : null; });
+  WG.onUpdate(tick);
+  WG.on('leave', () => { end(); dispose(); });
+  WG.on('away', () => end());
+  WG.on('village', () => { end(); dispose(); });
+  WG.fishBonus = k => { const f = FK[k]; return f ? RAR[f.r].b : 1; };
+  WG.fishUse = k => { const S = W.save.fish; if (!S || !S.inv || !(S.inv[k] > 0)) return false; S.inv[k]--; if (!S.inv[k]) delete S.inv[k]; W.persist(); return true; };
+  WG.fishList = () => { const inv = (W.save.fish && W.save.fish.inv) || {}; return Object.keys(inv).filter(k => FK[k] && inv[k] > 0).map(k => ({species: k, name: FK[k].n, n: inv[k], bonus: RAR[FK[k].r].b, col: RAR[FK[k].r].c})).sort((a, b) => b.bonus - a.bonus || b.n - a.n); };
+}
+
+/* the nearest pond whose bank you stand on (within 2.2 m of the water's edge) */
+const inE = (p, x, z, pad) => Math.hypot((x - p.x) / (p.rx + pad), (z - p.z) / (p.rz + pad)) < 1;
+const inner = p => (W.ponds || []).find(o => o !== p && o.rx * o.rz < p.rx * p.rz && inE(p, o.x, o.z, 0));   /* a pool inside this one (the falls plunge in the bamboo pond): you reach it by casting */
+function pondAt(me) {
+  let best = null, bd = 2.2;
+  for (const p of W.ponds || []) {
+    if ((W.ponds || []).some(o => o !== p && o.rx * o.rz > p.rx * p.rz && inE(o, p.x, p.z, 0))) continue;
+    const lx = me.x - p.x, lz = me.z - p.z, d = Math.hypot(lx, lz) || 1e-3, c = lx / d, s = lz / d, r = 1 / Math.hypot(c / p.rx, s / p.rz), rim = d - r;
+    if (rim < bd && rim > -0.8) { bd = rim; best = {p, d, r, rim, fx: -c, fz: -s}; }
+  }
+  if (best) span(best, me);
+  return best;
+}
+/* aim (at the inner pool if there is one, else the middle) and the stretch of water along that line: a = where the water starts, far = the longest cast */
+function span(q, me) {
+  const p = q.p, I = q.in = inner(p); if (I) { const dx = I.x - me.x, dz = I.z - me.z, l = Math.hypot(dx, dz) || 1; q.fx = dx / l; q.fz = dz / l; }
+  const X = (me.x - p.x) / p.rx, Z = (me.z - p.z) / p.rz, U = q.fx / p.rx, V = q.fz / p.rz, A = U * U + V * V, B = 2 * (X * U + Z * V), C = X * X + Z * Z - 1, D = B * B - 4 * A * C;
+  if (D < 0) { q.a = Math.max(0, q.rim); q.far = q.d + q.r - 0.45; } else { const sq = Math.sqrt(D); q.a = Math.max(0, (-B - sq) / (2 * A)); q.far = (-B + sq) / (2 * A) - 0.45; }
+  q.far = Math.min(q.far, q.a + 9); q.lo = q.hi = -1;
+  if (I) for (let i = 0; i <= 50; i++) { const k = i / 50, d = q.a + 0.45 + k * Math.max(0.2, q.far - q.a - 0.45), x = me.x + q.fx * d, z = me.z + q.fz * d; if (Math.hypot(x - I.x, z - I.z) < 1.8 || inE(I, x, z, 0.8)) { if (q.lo < 0) q.lo = k; q.hi = k; } }
+}
+
+/* ---------- start / end ---------- */
+function start(q) {
+  if (W.busy || F.st !== 'off') return;
+  build(); W.busy = 'fish'; F.q = q; F.cp = null; F.n = 0; F.hold = 0; F.ptr.clear(); F.wy = (q.p.y || 0) + 0.06;
+  W.VG.yaw = Math.atan2(q.fx, q.fz);   /* face the water */
+  F.hand = null; W.VG.me.obj.traverse(o => { if (!F.hand && o.isBone && /righthand$/i.test(o.name)) F.hand = o; });
+  F.root.classList.add('on'); set('aim'); W.sfx('equip', 0.35, 1.3);
+}
+function end() {
+  if (F.st === 'off') return;
+  F.st = 'off'; F.hold = 0; F.ptr.clear(); if (W.busy === 'fish') W.busy = 0;
+  if (F.root) { F.root.classList.remove('on'); F.log.classList.remove('on'); }
+  if (F.g) F.g.visible = false;
+}
+function set(st) {
+  F.st = st; F.t = 0; F.hud.dataset.m = st === 'aim' ? 'pow' : st === 'reel' ? 'ten' : st === 'show' ? 'show' : ''; F.hud.classList.remove('hot', 'win');
+  F.card.style.display = st === 'show' ? 'block' : 'none'; F.again.style.display = st === 'show' ? '' : 'none'; F.spc.style.display = st === 'show' ? 'none' : ''; F.logB.style.display = st === 'aim' || st === 'show' ? '' : 'none';
+  if (st === 'aim') { F.pow = 0; const q = F.q, z2 = F.zone2; if (q.lo >= 0) { z2.style.display = 'block'; z2.style.left = (q.lo * 100).toFixed(1) + '%'; z2.style.width = (Math.max(0.03, q.hi - q.lo) * 100).toFixed(1) + '%'; } else z2.style.display = 'none'; say('Tap to cast!', q.lo >= 0 ? 'Gold reaches the ' + (q.in.id === 'falls' ? 'waterfall' : 'deep pool') + (q.in.id === 'falls' && W.shift() === 'night' ? ': rare fish at night!' : '') : 'Stop the bar in the green for a good cast'); }
+  if (st === 'wait') { F.tooSoon = 0; say(F.cp && F.cp.id === 'falls' ? 'At the waterfall… wait' : 'Wait for the bite…', 'Little nibbles don\'t count. Tap on the big dip!'); }
+  if (st === 'back') F.bk0 = F.bob.position.clone();
+}
+function say(a, b) { if (F.msg.textContent !== a) F.msg.textContent = a; if (F.sub.textContent !== (b || '')) F.sub.textContent = b || ''; }
+
+/* ---------- input: the whole screen below the top bar is the button ---------- */
+function press(e) {
+  if (e) { e.preventDefault(); F.ptr.add(e.pointerId); try { e.target.setPointerCapture(e.pointerId); } catch (x) { /* fine */ } } F.hold = Math.max(1, F.ptr.size);
+  const s = F.st;
+  if (s === 'aim' && F.t > 0.25) cast();
+  else if (s === 'wait' && F.t > 0.4) { F.wT += 1.2; F.tooSoon++; say('Too soon!', 'Wait for the big dip, then tap'); ripple(F.bx, F.bz, 0.5, 0.5); snd('plop'); }
+  else if (s === 'bite') hook();
+  else if (s === 'reel') { snd('click'); }
+}
+function release(e) { if (e) { e.preventDefault(); F.ptr.delete(e.pointerId); } F.hold = F.ptr.size; }
+
+function cast() {
+  const q = F.q, a = q.a, far = q.far;
+  F.nice = F.pow >= 0.7 && F.pow <= 0.9;
+  F.dist = a + 0.45 + F.pow * Math.max(0.2, far - a - 0.45);
+  const me = W.me(); F.bx = me.x + q.fx * F.dist; F.bz = me.z + q.fz * F.dist;
+  const I = q.in; F.cp = I && (Math.hypot(F.bx - I.x, F.bz - I.z) < 1.8 || inE(I, F.bx, F.bz, 0.8)) ? I : q.p;   /* where the bobber lands decides the fish */
+  F.bankX = me.x + q.fx * (a + 0.25); F.bankZ = me.z + q.fz * (a + 0.25);
+  F.from = F.bob.position.clone(); F.flyT = 0.45 + F.dist * 0.06;
+  set('fly'); say(F.cp !== q.p ? 'Into the ' + (F.cp.id === 'falls' ? 'waterfall' : 'deep pool') + '!' : F.nice ? 'Nice cast!' : F.pow < 0.25 ? 'A short one…' : 'Cast!', ''); if (F.cp !== q.p) F.hud.classList.add('win'); if (F.nice) F.hud.classList.add('win');
+  snd('whoosh'); W.buzz('LIGHT');
+}
+function landBobber() {
+  const sh = W.shift(); F.sp = pick(F.cp.id, sh, F.nice);
+  F.wT = (F.nice ? 1.5 + Math.random() * 2.5 : 3 + Math.random() * 4);
+  F.nib = []; const nn = Math.floor(Math.random() * 3); for (let i = 0; i < nn; i++) F.nib.push(0.6 + Math.random() * (F.wT - 1));
+  ripple(F.bx, F.bz, 0.9, 0.8); splash(F.bx, F.wy, F.bz, 10, 1.4); snd('plop'); set('wait');
+}
+function hook() {
+  const f = F.sp, ri = RAR[f.r].i, quick = F.t < 0.3;
+  F.L = quick ? 0.78 : 0.92; F.ten = 0.25; F.run = ''; F.rT = 0; F.nextRun = 1 + Math.random() * 0.6; F.ri = ri;
+  set('reel'); say(quick ? 'Hooked! Quick hands!' : 'Hooked!', 'Hold to reel in. Let go when the line glows red');
+  W.buzz('MEDIUM'); W.sfx('strike', 0.35, 1.3); splash(F.bob.position.x, F.wy, F.bob.position.z, 14, 2);
+}
+function lose(a, b, heavy) { say(a, b); W.buzz(heavy ? 'HEAVY' : 'LIGHT'); set('back'); F.msgHold = 1; }
+
+/* species roll: only fish that live in this pond at this time; rare fish (Epic, Legendary) only at the waterfall at night */
+function pick(id, sh, nice) {
+  let L = FISH.filter(f => f.p.split(' ').includes(id));
+  if (!L.length) L = FISH.filter(f => f.r === 'Common' || f.k === 'koi');
+  L = L.filter(f => (!f.s || f.s.split(' ').includes(sh)) && (RAR[f.r].i < 3 || (id === 'falls' && sh === 'night')));
+  let tot = 0; const w = L.map(f => { const fl = id === 'falls' ? (RAR[f.r].i === 0 ? 0.35 : RAR[f.r].i >= 3 ? 2.5 : 1) : 1, x = RAR[f.r].w * fl * (nice && RAR[f.r].i >= 2 ? 1.5 : 1);   /* review: the falls at night gave ~88% commons; now ~15% Ghost Catfish, ~7% Ryujin Koi */ tot += x; return x; });
+  let r = Math.random() * tot; for (let i = 0; i < L.length; i++) { r -= w[i]; if (r < 0) return L[i]; } return L[0] || FK.loach;
+}
+
+/* ---------- the catch ---------- */
+function landFish() {
+  const f = F.sp, u = Math.pow(Math.random(), 1.6), cm = Math.round(f.cm[0] + (f.cm[1] - f.cm[0]) * u);
+  const S = W.save.fish && typeof W.save.fish === 'object' ? W.save.fish : (W.save.fish = {inv: {}, log: {}}); S.inv = S.inv || {}; S.log = S.log || {};
+  const was = S.log[f.k], nw = !was, big = !nw && cm > was.big;
+  S.inv[f.k] = (S.inv[f.k] || 0) + 1; S.log[f.k] = {n: (was ? was.n : 0) + 1, big: Math.max(cm, was ? was.big : 0), t: was ? was.t : Date.now()}; W.persist();
+  F.cm = cm; F.n++; fishLook(f, cm); splash(F.fl0.x, F.wy, F.fl0.z, 20, 2.4); ripple(F.fl0.x, F.fl0.z, 1.4, 0.9); snd('splash');
+  const R = RAR[f.r];
+  F.cardN.textContent = f.n; F.cardN.style.color = R.c; F.cardNew.textContent = nw ? 'New!' : big ? 'Biggest yet!' : ''; F.cardS.textContent = cm + ' cm · ' + f.r + (F.cp && F.cp.id === 'falls' ? ' · at the waterfall' : '') + (S.inv[f.k] > 1 ? ' · ' + S.inv[f.k] + ' in your bag' : '');
+  F.cardB.textContent = 'Good treat for taming: widens the sweet spot';
+  if (R.i >= 2) setTimeout(() => { if (F.st !== 'show' || !F.fishG) return; const G = F.fishG.position; for (let i = 0; i < R.i; i++) W.mark(G.x - 0.4 + (i - (R.i - 1) / 2) * 0.5, G.z, '✦', R.c, G.y + 0.4 + (i % 2) * 0.3); }, 750);   /* a rare one sparkles */
+  W.sfx('chime', 0.45, R.i >= 2 ? 0.9 : 1.15); if (nw || R.i >= 2) setTimeout(() => W.sfx('equip', 0.3, 1.6), 260); W.buzz('HEAVY');
+  set('land');
+}
+
+/* ---------- every frame ---------- */
+const V = {};
+function tick(dt) {
+  if (F.st === 'off') { if (F.ck > 0.001 && F.g) camTick(dt); return; }
+  if (W.where() !== 'wild') { end(); return; }
+  F.t += dt; const s = F.st;
+  if (s === 'aim') { const ph = (F.t * 0.72) % 2, q = F.q; F.pow = ph < 1 ? ph : 2 - ph; F.fill.style.width = (F.pow * 100).toFixed(1) + '%'; if (q.lo >= 0) F.msg.textContent = F.pow >= q.lo && F.pow <= q.hi ? 'Cast to the waterfall!' : 'Tap to cast!'; }
+  else if (s === 'fly' && F.t >= F.flyT) landBobber();
+  else if (s === 'wait') {
+    for (let i = F.nib.length - 1; i >= 0; i--) if (F.t >= F.nib[i]) { F.nib.splice(i, 1); F.nibT = 0.3; ripple(F.bx, F.bz, 0.35, 0.45); snd('nib'); }
+    if (F.t >= F.wT) { set('bite'); say('Tap now!', 'Something bit!'); F.hud.classList.add('hot'); W.mark(F.bx - 0.4, F.bz, '!', '#ffe14a', 1.1); W.buzz('MEDIUM'); snd('splash'); ripple(F.bx, F.bz, 1.3, 0.9); splash(F.bx, F.wy, F.bz, 16, 1.8); }
+  }
+  else if (s === 'bite' && F.t > FT.bite[RAR[F.sp.r].i]) lose('It got away…', 'Tap faster on the big dip');
+  else if (s === 'reel') reelTick(dt);
+  else if (s === 'land' && F.t >= 0.7) { set('show'); say('', ''); }
+  else if (s === 'back') { if (F.t > (F.msgHold ? 1.5 : 0.6)) { F.msgHold = 0; set('aim'); } }
+  rodTick(dt); fxTick(dt); camTick(dt);
+}
+
+function reelTick(dt) {
+  const i = F.ri, hold = F.hold > 0;
+  F.nextRun -= dt;
+  if (!F.run && F.nextRun <= 0) { F.run = 'warn'; F.rT = 0; W.buzz('LIGHT'); snd('zip'); }
+  if (F.run) { F.rT += dt; if (F.run === 'warn' && F.rT > 0.4) { F.run = 'run'; F.rT = 0; splash(F.bob.position.x, F.wy, F.bob.position.z, 8, 1.2); } else if (F.run === 'run' && F.rT > FT.len[i]) { F.run = ''; F.nextRun = FT.gap[i] * (0.7 + Math.random() * 0.6); } }
+  const pull = F.run === 'run', tired = 0.65 + 0.35 * Math.min(1, F.L);
+  if (hold) {
+    if (pull) F.ten += FT.pow[i] * tired * dt; else F.ten += (0.38 - F.ten) * Math.min(1, dt * 2.5);
+    F.L -= (pull ? 0.03 : FT.reel[i]) * dt;
+    F.clk = (F.clk || 0) - dt; if (F.clk <= 0) { F.clk = 0.085; snd('click'); }
+  } else {
+    F.ten = Math.max(0, F.ten - (pull ? 1.3 : 0.9) * dt);
+    if (pull) F.L += 0.1 * dt;
+  }
+  if (pull && Math.random() < dt * 5) ripple(F.bob.position.x, F.bob.position.z, 0.45, 0.55);
+  const hot = pull || F.ten > 0.72;
+  F.hud.classList.toggle('hot', hot);
+  say(pull ? (hold ? 'Let go!' : 'It pulls! Wait…') : F.run === 'warn' ? 'It\'s turning…' : hold ? 'Reel, reel!' : 'Hold to reel in', pull ? 'The line glows red: let it run' : 'Let go when the line glows red');
+  F.fill.style.width = (Math.min(1, F.ten) * 100).toFixed(1) + '%';
+  F.fill.style.background = F.ten > 0.72 ? '#ff4a3a' : F.ten > 0.5 ? '#ffd34a' : '#5fd88a';
+  F.fish2.style.left = (Math.max(0, Math.min(1, 1 - F.L)) * 100).toFixed(1) + '%';
+  if (F.ten >= 1) { snd('snap'); W.sfx('hit2', 0.3, 1.4); lose('Snap! The line broke.', 'Let go when it pulls hard', 1); return; }
+  if (F.L > 1.2) { lose('It swam off with the bait…', 'Reel in between its pulls'); return; }
+  if (F.L <= 0.05) landFish();
+}
+
+/* ---------- 3D: rod, line, bobber, fish, ripples, splash ---------- */
+function build() {
+  if (!F.root) buildDom();
+  if (F.g) { if (!F.g.parent) W.scene().add(F.g); F.g.visible = true; return; }
+  const g = F.g = new T.Group(); W.scene().add(g);
+  const cyl = (r0, r1, h, col) => { const q = new T.CylinderGeometry(r0, r1, h, 6); q.translate(0, h / 2, 0); return new T.Mesh(q, new T.MeshLambertMaterial({color: col, emissive: 0x1a120a})); };
+  const rod = F.rod = new T.Group(); rod.matrixAutoUpdate = false; g.add(rod);
+  const butt = cyl(0.034, 0.03, 0.42, 0x4a2c18); butt.position.y = -0.3; rod.add(butt);
+  const base = cyl(0.024, 0.016, 1.2, 0xc9a46a); base.position.y = 0.1; rod.add(base);
+  const reel = new T.Mesh(new T.CylinderGeometry(0.06, 0.06, 0.05, 10), new T.MeshLambertMaterial({color: 0x8a8f9a, emissive: 0x202630})); reel.rotation.z = Math.PI / 2; reel.position.set(0, 0, 0.07); rod.add(reel);
+  const tp = F.tipP = new T.Group(); tp.position.y = 1.3; rod.add(tp);
+  const tip = F.tip = cyl(0.014, 0.006, 1.0, 0xd8b878); tp.add(tip);
+  /* the line: a thin ribbon turned to the camera (a 1 px line vanishes on a phone) */
+  const lg = new T.BufferGeometry(), ix = []; lg.setAttribute('position', new T.BufferAttribute(new Float32Array(LN * 6), 3)); for (let i = 0; i < LN - 1; i++) { const a = i * 2; ix.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); } lg.setIndex(ix);
+  F.line = new T.Mesh(lg, new T.MeshBasicMaterial({color: 0xdfe8ff, transparent: true, opacity: 0.9, side: T.DoubleSide, depthWrite: false})); F.line.frustumCulled = false; g.add(F.line); F.lp = []; for (let i = 0; i < LN; i++) F.lp.push(new T.Vector3());
+  const bg = new T.SphereGeometry(0.075, 12, 8), cols = [], P = bg.attributes.position; for (let i = 0; i < P.count; i++) { const top = P.getY(i) > 0.005; cols.push(top ? 1 : 0.95, top ? 0.2 : 0.95, top ? 0.18 : 0.92); } bg.setAttribute('color', new T.Float32BufferAttribute(cols, 3));
+  F.bob = new T.Mesh(bg, new T.MeshBasicMaterial({vertexColors: true})); g.add(F.bob);
+  F.ringG = new T.RingGeometry(0.9, 1, 32); F.rips = [];
+  const dc = document.createElement('canvas'); dc.width = dc.height = 32; const x = dc.getContext('2d'), rg = x.createRadialGradient(16, 16, 0, 16, 16, 16); rg.addColorStop(0, 'rgba(255,255,255,1)'); rg.addColorStop(0.5, 'rgba(220,235,255,.8)'); rg.addColorStop(1, 'rgba(200,220,255,0)'); x.fillStyle = rg; x.fillRect(0, 0, 32, 32);
+  F.dotT = new T.CanvasTexture(dc); const sg = new T.BufferGeometry(); sg.setAttribute('position', new T.BufferAttribute(new Float32Array(40 * 3), 3));
+  F.spl = new T.Points(sg, new T.PointsMaterial({size: 0.13, map: F.dotT, transparent: true, depthWrite: false, color: 0xd8e8ff})); F.spl.frustumCulled = false; F.splV = []; for (let i = 0; i < 40; i++) F.splV.push({x: 0, y: -9, z: 0, vx: 0, vy: 0, vz: 0, l: 0}); g.add(F.spl);
+  F.fishG = new T.Group(); F.fishG.visible = false; g.add(F.fishG);
+}
+/* a fish made in code: a lathe body, forked tail, back fin and eyes; one mesh, tinted per species */
+function fishMesh() {
+  if (F.fish) return F.fish;
+  const pts = []; for (let i = 0; i <= 12; i++) { const t = i / 12, y = t - 0.5, r = Math.sin(Math.pow(t, 0.8) * Math.PI) * 0.17 * (t > 0.85 ? 0.9 : 1); pts.push(new T.Vector2(Math.max(0.004, r), y)); }
+  const body = new T.LatheGeometry(pts, 12); body.rotateZ(-Math.PI / 2); body.scale(1, 1, 0.55);   /* nose to +x, tall and thin */
+  const tri = (a, b, c) => { const q = new T.BufferGeometry(); q.setAttribute('position', new T.Float32BufferAttribute([...a, ...b, ...c], 3)); q.computeVertexNormals(); return q; };
+  const tail = [tri([-0.46, 0, 0], [-0.74, 0.2, 0], [-0.64, 0, 0]), tri([-0.46, 0, 0], [-0.64, 0, 0], [-0.74, -0.2, 0])], fin = tri([-0.1, 0.15, 0], [0.12, 0.16, 0], [-0.16, 0.3, 0]), belly = tri([-0.18, -0.13, 0], [0.02, -0.14, 0], [-0.22, -0.24, 0]);
+  const eye = []; for (const z of [-1, 1]) { const e = new T.SphereGeometry(0.028, 6, 4); e.translate(0.36, 0.035, z * 0.05); eye.push(e); }
+  const parts = [body, ...tail, fin, belly, ...eye], cols = [[1, 1, 1], [0.8, 0.8, 0.8], [0.8, 0.8, 0.8], [0.7, 0.7, 0.7], [0.85, 0.85, 0.85], [0.05, 0.05, 0.05], [0.05, 0.05, 0.05]];
+  const geo = merge(parts.map((q, i) => { const n = q.toNonIndexed ? (q.index ? q.toNonIndexed() : q) : q, P = n.attributes.position, c = []; for (let j = 0; j < P.count; j++) { const sh = i === 0 ? (P.getY(j) > 0.02 ? 0.72 : 1.05) : 1; c.push(cols[i][0] * sh, cols[i][1] * sh, cols[i][2] * sh); } n.setAttribute('color', new T.Float32BufferAttribute(c, 3)); if (!n.attributes.normal) n.computeVertexNormals(); return n; }));
+  F.fish = new T.Mesh(geo, new T.MeshLambertMaterial({vertexColors: true, side: T.DoubleSide, color: 0xffffff})); F.fishG.add(F.fish);
+  return F.fish;
+}
+function merge(L) {
+  let n = 0; for (const q of L) n += q.attributes.position.count;
+  const p = new Float32Array(n * 3), no = new Float32Array(n * 3), c = new Float32Array(n * 3); let o = 0;
+  for (const q of L) { p.set(q.attributes.position.array, o); no.set(q.attributes.normal.array, o); c.set(q.attributes.color.array, o); o += q.attributes.position.count * 3; }
+  const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(p, 3)); g.setAttribute('normal', new T.BufferAttribute(no, 3)); g.setAttribute('color', new T.BufferAttribute(c, 3)); return g;
+}
+function fishLook(f, cm) {
+  const m = fishMesh(), len = 0.32 + Math.min(cm, 140) / 100 * 0.75;
+  m.material.color.setHex(f.c); m.material.emissive.setHex(f.c).multiplyScalar(0.4); if (f.g) m.material.emissive.add(new T.Color(f.g));
+  m.scale.set(len * (f.eel ? 1.5 : 1), len * (f.eel ? 0.45 : f.k === 'catfish' ? 0.8 : 1), len * (f.eel ? 0.7 : 1)); F.fishLen = len * (f.eel ? 1.5 : 1);
+  F.fishG.visible = true; F.fishG.position.copy(F.bob.position); F.fl0 = F.bob.position.clone();
+}
+
+const Y = {}; function v3(k) { return Y[k] || (Y[k] = new (T.Vector3)()); }
+function rodTick(dt) {
+  const s = F.st, q = F.q, me = W.me(), fw = v3('fw').set(q.fx, 0, q.fz), up = v3('up').set(0, 1, 0);
+  /* pitch: raised back while aiming, whipped forward on the cast, up with the tension while reeling, high to show the catch */
+  let tp = 0.5, bend = 0;
+  if (s === 'aim') tp = 1.25 + F.pow * 0.45; else if (s === 'fly') tp = F.t < 0.12 ? 1.75 : 0.45; else if (s === 'bite') tp = 0.32;
+  else if (s === 'reel') { tp = 0.6 + F.ten * 0.45; bend = F.ten * 0.7 + (F.run === 'run' ? 0.2 : 0); } else if (s === 'land' || s === 'show') { tp = 1.0; bend = 0.3; } else if (s === 'back') tp = 0.9;
+  F.pitch += (tp - F.pitch) * Math.min(1, dt * (s === 'fly' ? 16 : 6)); F.bend += (bend - F.bend) * Math.min(1, dt * 8);
+  /* grip: the right hand if the hunter has one, else beside him */
+  const gp = v3('gp'); if (F.hand) F.hand.getWorldPosition(gp); else gp.set(me.x, 1.1, me.z);
+  if (!F.hand || gp.distanceTo(me) > 3) { const sd = v3('sd').crossVectors(fw, up); gp.set(me.x + sd.x * 0.35 + fw.x * 0.3, 1.05, me.z + sd.z * 0.35 + fw.z * 0.3); }
+  const sx0 = v3('sx0').crossVectors(fw, up).normalize(), d = v3('d').copy(fw).multiplyScalar(Math.cos(F.pitch)).addScaledVector(up, Math.sin(F.pitch)).addScaledVector(sx0, 0.3).normalize(), sx = v3('sx').crossVectors(d, up).normalize(), z = v3('z').crossVectors(sx, d);   /* held out to your right so the line reads beside you */
+  F.rod.matrix.makeBasis(sx, d, z).setPosition(gp); F.rod.matrixWorldNeedsUpdate = true; F.tipP.rotation.x = -F.bend; F.rod.updateMatrixWorld(true);
+  const tip = F.tip.localToWorld(v3('tip').set(0, 1.0, 0));
+  /* bobber */
+  const B = F.bob.position, wy = F.wy, t = F.t; let sag = 0.3, show = true;
+  if (s === 'aim') { const sw = Math.sin(W.VWG.u.value * 2.2) * 0.08; B.set(tip.x + fw.x * sw, tip.y - 0.5, tip.z + fw.z * sw); sag = 0; }
+  else if (s === 'fly') { const k = Math.min(1, t / F.flyT), h = 1.0 + F.dist * 0.22; B.set(F.from.x + (F.bx - F.from.x) * k, F.from.y + (wy - F.from.y) * k + Math.sin(k * Math.PI) * h, F.from.z + (F.bz - F.from.z) * k); sag = 0.05; }
+  else if (s === 'wait') { F.nibT = Math.max(0, (F.nibT || 0) - dt); B.set(F.bx, wy + Math.sin(t * 2.4) * 0.015 - (F.nibT > 0 ? Math.sin(F.nibT / 0.3 * Math.PI) * 0.06 : 0), F.bz); sag = 0.35; }
+  else if (s === 'bite') { B.set(F.bx + Math.sin(t * 40) * 0.04, wy - 0.13, F.bz + Math.cos(t * 33) * 0.04); sag = 0.05; }
+  else if (s === 'reel') { const L = Math.max(0, Math.min(1.2, F.L)), r = F.run === 'run' ? 1 : F.run === 'warn' ? 0.4 : 0, lat = Math.sin(t * 7) * 0.3 * r; B.set(F.bankX + (F.bx - F.bankX) * L + sx.x * lat, wy - r * 0.08 + Math.sin(t * 25) * 0.02 * r, F.bankZ + (F.bz - F.bankZ) * L + sx.z * lat); sag = 0.3 * (1 - Math.min(1, F.ten)); }
+  else if (s === 'back') { const k = Math.min(1, t / 0.6); B.set(F.bk0.x + (tip.x - F.bk0.x) * k, F.bk0.y + (tip.y - 0.5 - F.bk0.y) * k + Math.sin(k * Math.PI) * 0.6, F.bk0.z + (tip.z - F.bk0.z) * k); sag = 0.1; }
+  else show = false;
+  F.bob.visible = show;
+  /* the fish: leaps from the water, then hangs from the line, flopping, its side to the camera */
+  let end = B;
+  if (s === 'land' || s === 'show') {
+    const hang = v3('hang').set(tip.x, tip.y - 0.35 - F.fishLen * 0.5, tip.z), k = s === 'land' ? Math.min(1, t / 0.7) : 1, e = k * k * (3 - 2 * k), G = F.fishG;
+    G.position.set(F.fl0.x + (hang.x - F.fl0.x) * e, F.fl0.y + (hang.y - F.fl0.y) * e + Math.sin(k * Math.PI) * 1.2, F.fl0.z + (hang.z - F.fl0.z) * e);
+    const cam = W.cam().position; G.rotation.set(0, Math.atan2(cam.x - G.position.x, cam.z - G.position.z), 0);
+    const fl = s === 'show' ? Math.sin(t * (t < 1.5 ? 11 : 6)) * (t < 1.5 ? 0.45 : 0.15) : t * 9;
+    F.fish.rotation.set(fl * 0.4, 0, Math.PI / 2 + Math.sin(fl) * 0.3); sag = 0;
+    end = v3('mouth').set(G.position.x, G.position.y + F.fishLen * 0.48, G.position.z);
+  } else if (F.fishG) F.fishG.visible = false;
+  /* the line: tip to bobber (or the fish's mouth), sagging with slack */
+  const hot = s === 'reel' ? Math.max(F.run === 'run' ? 1 : F.run === 'warn' ? 0.5 : 0, Math.min(1, Math.max(0, (F.ten - 0.5) / 0.35))) : s === 'bite' ? 0.6 : 0;
+  F.line.material.color.setRGB(0.87 + 0.13 * hot, 0.91 - 0.68 * hot, 1 - 0.78 * hot);
+  const A = F.line.geometry.attributes.position, dl = tip.distanceTo(end), lp = F.lp, cp = W.cam().position, tg = v3('tg'), vw = v3('vw'), w = 0.011 + 0.008 * hot;
+  for (let i = 0; i < LN; i++) { const k = i / (LN - 1); lp[i].set(tip.x + (end.x - tip.x) * k, tip.y + (end.y - tip.y) * k - sag * 4 * k * (1 - k) * Math.min(1.5, dl / 3), tip.z + (end.z - tip.z) * k); }
+  for (let i = 0; i < LN; i++) { tg.subVectors(lp[Math.min(LN - 1, i + 1)], lp[Math.max(0, i - 1)]); vw.subVectors(cp, lp[i]); tg.cross(vw).normalize().multiplyScalar(w); A.setXYZ(i * 2, lp[i].x + tg.x, lp[i].y + tg.y, lp[i].z + tg.z); A.setXYZ(i * 2 + 1, lp[i].x - tg.x, lp[i].y - tg.y, lp[i].z - tg.z); }
+  A.needsUpdate = true;
+}
+
+function ripple(x, z, s, op) {
+  if (!F.g || F.rips.length > 8) return;
+  const m = new T.Mesh(F.ringG, new T.MeshBasicMaterial({color: 0xcfd8ff, transparent: true, opacity: op, depthWrite: false, blending: T.AdditiveBlending}));
+  m.rotation.x = -Math.PI / 2; m.position.set(x, F.wy + 0.005, z); m.scale.setScalar(0.05); m.renderOrder = 3; F.g.add(m); F.rips.push({m, t: 0, s, op});
+}
+function splash(x, y, z, n, p) {
+  for (const q of F.splV) { if (n <= 0) break; if (q.l > 0) continue; const a = Math.random() * 6.283, h = Math.random() * 0.6 * p; q.x = x; q.y = y; q.z = z; q.vx = Math.cos(a) * h; q.vz = Math.sin(a) * h; q.vy = 1.2 * p * (0.5 + Math.random() * 0.6); q.l = 0.6 + Math.random() * 0.4; n--; }
+}
+function fxTick(dt) {
+  for (let i = F.rips.length - 1; i >= 0; i--) { const r = F.rips[i]; r.t += dt; const k = r.t / 1.6; r.m.scale.setScalar(0.05 + r.s * k); r.m.material.opacity = r.op * (1 - k) * Math.min(1, r.t * 8); if (k >= 1) { F.g.remove(r.m); r.m.material.dispose(); F.rips.splice(i, 1); } }
+  const A = F.spl.geometry.attributes.position; let any = 0;
+  F.splV.forEach((q, i) => { if (q.l > 0) { any = 1; q.l -= dt; q.vy -= 6 * dt; q.x += q.vx * dt; q.y += q.vy * dt; q.z += q.vz * dt; if (q.y < F.wy) q.l = 0; } A.setXYZ(i, q.x, q.l > 0 ? q.y : -9, q.z); });
+  A.needsUpdate = true; F.spl.visible = !!any;
+}
+
+/* camera: eases in behind you, looking over the water; closer on the catch */
+function camTick(dt) {
+  const on = F.st !== 'off'; F.ck += ((on ? 1 : 0) - F.ck) * Math.min(1, dt * (on ? 2.2 : 3)); if (!on && F.ck < 0.002) { F.ck = 0; return; }
+  const cam = W.cam(), me = W.me(), q = F.q, fw = v3('cfw').set(q.fx, 0, q.fz), sx = v3('csx').set(-q.fz, 0, q.fx), sh = F.st === 'show' || F.st === 'land';
+  const P = v3('cP'), L = v3('cL');
+  if (sh && F.fishG) { const G = F.fishG.position, k2 = 0.8 + F.fishLen * 1.1; P.set(G.x - fw.x * 2.3 * k2 + sx.x * 1.3 * k2, G.y + 0.35, G.z - fw.z * 2.3 * k2 + sx.z * 1.3 * k2);   /* backs off for a big one */ L.copy(G); L.y -= 0.25; }
+  else { const far = F.st === 'aim' ? 2.5 : Math.min(6, (F.dist || 3)) * 0.6 + 0.6; P.set(me.x - fw.x * 5.4 - sx.x * 0.7, 4.6, me.z - fw.z * 5.4 - sx.z * 0.7); L.set(me.x + fw.x * far, 0.3, me.z + fw.z * far); }
+  if (!F.cP) { F.cP = P.clone(); F.cL = L.clone(); }
+  const k = Math.min(1, dt * 3); F.cP.lerp(P, k); F.cL.lerp(L, k);
+  const e = F.ck * F.ck * (3 - 2 * F.ck), gl = v3('gl'); cam.getWorldDirection(gl).multiplyScalar(10).add(cam.position);
+  cam.position.lerp(F.cP, e); gl.lerp(F.cL, e); cam.lookAt(gl);
+  if (W.VWG && W.VWG.cam) W.VWG.cam.value.copy(cam.position);
+  if (!on && F.ck < 0.01) F.cP = null;
+}
+
+/* ---------- sounds (synthesized, quiet; nothing when muted) ---------- */
+function snd(k) {
+  const G = window.__game, c = W.audio ? W.audio() : G && G.audio && G.audio.ctx; if (W.save.mute || !c || c.state !== 'running') return;
+  try {
+    const t = c.currentTime, o = c.createOscillator(), g = c.createGain(); o.connect(g); g.connect(c.destination);
+    const env = (v, d) => { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + d); o.start(t); o.stop(t + d + 0.02); };
+    if (k === 'plop' || k === 'nib') { o.type = 'sine'; o.frequency.setValueAtTime(k === 'nib' ? 1500 : 1100, t); o.frequency.exponentialRampToValueAtTime(k === 'nib' ? 700 : 300, t + 0.12); env(k === 'nib' ? 0.035 : 0.09, 0.18); }
+    else if (k === 'click') { o.type = 'square'; o.frequency.setValueAtTime(2600, t); env(0.018, 0.025); }
+    else if (k === 'zip') { o.type = 'sawtooth'; o.frequency.setValueAtTime(140, t); o.frequency.linearRampToValueAtTime(260, t + 0.35); env(0.035, 0.38); }
+    else if (k === 'whoosh' || k === 'splash' || k === 'snap') {
+      o.disconnect(); const n = Math.floor(c.sampleRate * 0.4), b = c.createBuffer(1, n, c.sampleRate), D = b.getChannelData(0); for (let i = 0; i < n; i++) D[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, k === 'snap' ? 6 : 2);
+      const s = c.createBufferSource(), f = c.createBiquadFilter(); s.buffer = b; f.type = 'bandpass'; f.Q.value = 0.8; s.connect(f); f.connect(g);
+      if (k === 'whoosh') { f.frequency.setValueAtTime(2400, t); f.frequency.exponentialRampToValueAtTime(500, t + 0.35); } else f.frequency.value = k === 'snap' ? 3800 : 900;
+      g.gain.setValueAtTime(k === 'splash' ? 0.2 : 0.12, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.4); s.start(t); s.stop(t + 0.42);
+      if (k === 'splash') { const o2 = c.createOscillator(), g2 = c.createGain(); o2.frequency.setValueAtTime(700, t); o2.frequency.exponentialRampToValueAtTime(180, t + 0.15); g2.gain.setValueAtTime(0.0001, t); g2.gain.exponentialRampToValueAtTime(0.12, t + 0.01); g2.gain.exponentialRampToValueAtTime(0.0001, t + 0.22); o2.connect(g2); g2.connect(c.destination); o2.start(t); o2.stop(t + 0.25); }
+    }
+  } catch (e) { /* sound is a nicety */ }
+}
+
+/* ---------- DOM: the fishing panel and the catch log ---------- */
+const CSS = `
+#wgf-root{position:fixed;inset:0;z-index:64;display:none;pointer-events:none;font-family:"Caveat Brush",cursive;color:#e6f0ff;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#wgf-root.on{display:block}
+html body.vg-on>div#wgf-root:not(#vg-ui){visibility:visible!important}
+#wgf-tap{position:absolute;left:0;right:0;bottom:0;top:calc(env(safe-area-inset-top) + 70px);pointer-events:auto;touch-action:none;-webkit-tap-highlight-color:transparent}
+#wgf-hud{position:absolute;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom) + 14px);max-width:420px;margin:0 auto;padding:10px 12px;border-radius:22px;background:rgba(10,18,36,.86);border:2px solid rgba(150,200,255,.42);box-shadow:0 10px 30px rgba(0,0,0,.55);text-align:center;box-sizing:border-box;pointer-events:none;transition:border-color .15s,box-shadow .15s}
+#wgf-hud.hot{border-color:#ff5a4a;box-shadow:0 0 28px rgba(255,80,60,.7)}
+#wgf-hud.hot #wgf-msg{color:#ff9a8a}
+#wgf-hud.win{border-color:#9dff9a;box-shadow:0 0 24px rgba(140,255,140,.5)}
+#wgf-msg{display:block;font-size:28px;line-height:1.1;min-height:30px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#wgf-sub{display:block;font-size:17px;line-height:1.15;color:#b8c8e6;min-height:20px;margin:2px 0 4px}
+#wgf-bar{position:relative;height:26px;border-radius:13px;background:#1b2540;box-shadow:inset 0 2px 6px rgba(0,0,0,.6);margin:4px 6px 6px;overflow:hidden;display:none}
+#wgf-hud[data-m=pow] #wgf-bar,#wgf-hud[data-m=ten] #wgf-bar,#wgf-hud[data-m=ten] #wgf-trk{display:block}
+#wgf-zone{position:absolute;top:0;bottom:0;left:70%;width:20%;background:rgba(140,255,150,.2);box-shadow:inset 3px 0 #9dff9a,inset -3px 0 #9dff9a}
+#wgf-hud[data-m=ten] #wgf-zone{left:72%;width:28%;background:rgba(255,70,70,.22);box-shadow:inset 2px 0 #ff6a6a}
+#wgf-zone2{position:absolute;top:0;bottom:0;display:none;background:rgba(255,205,80,.3);box-shadow:inset 3px 0 #ffcf5a,inset -3px 0 #ffcf5a}
+#wgf-hud[data-m=ten] #wgf-zone2{display:none!important}
+#wgf-fill{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:13px;background:linear-gradient(90deg,#6ab8ff,#d8efff)}
+#wgf-trk{position:relative;height:22px;margin:0 22px 4px 6px;display:none;border-bottom:2px dashed rgba(160,190,255,.35)}
+#wgf-trk i{position:absolute;bottom:-2px;font-style:normal;font-size:20px;line-height:22px;transform:translateX(-50%) scaleX(-1);transition:left .1s linear}
+#wgf-trk em{position:absolute;right:-22px;bottom:-1px;font-style:normal;font-size:18px}
+#wgf-card{display:none;padding:2px 0 4px}
+#wgf-hud[data-m=show] #wgf-msg,#wgf-hud[data-m=show] #wgf-sub{display:none}
+#wgf-card b{font-size:30px;line-height:1.1}
+#wgf-card .nw{display:inline-block;margin-left:8px;padding:0 8px;border-radius:10px;background:#ffcf5a;color:#2b1a0a;font-size:17px;vertical-align:middle}
+#wgf-card .nw:empty{display:none}
+#wgf-card small{display:block;font-size:18px;color:#cfdcf4}
+#wgf-card p{margin:4px 0 2px;font-size:16px;color:#9fe0a8}
+#wgf-row{display:flex;gap:8px;margin-top:6px;align-items:center}
+#wgf-row button,#wgf-lh button{pointer-events:auto;min-height:46px;min-width:46px;padding:0 14px;border-radius:23px;border:1px solid rgba(170,200,255,.45);background:rgba(30,44,76,.92);color:#dfe9ff;font:20px "Caveat Brush",cursive;touch-action:manipulation;white-space:nowrap}
+#wgf-row .sp{flex:1}
+#wgf-again{flex:1;border:0!important;background:linear-gradient(180deg,#fff3c9,#ffc46a)!important;color:#2b1a0a!important;font-size:24px!important;box-shadow:0 4px 0 #a86a1e}
+#wgf-again:active{transform:translateY(3px);box-shadow:0 1px 0 #a86a1e}
+#wgf-log{position:absolute;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 64px);bottom:calc(env(safe-area-inset-bottom) + 14px);max-width:420px;margin:0 auto;display:none;flex-direction:column;pointer-events:auto;background:rgba(9,15,30,.96);border:2px solid rgba(150,200,255,.45);border-radius:22px;box-sizing:border-box;padding:12px 12px 8px;box-shadow:0 12px 40px rgba(0,0,0,.6)}
+#wgf-log.on{display:flex}
+#wgf-lh{display:flex;align-items:center;gap:8px}
+#wgf-lh b{flex:1;font-size:28px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#wgf-lsub{font-size:16px;color:#9fb2d6;margin:2px 0 4px;text-align:left}
+#wgf-ll{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.wgf-i{display:flex;align-items:center;gap:10px;padding:6px 2px;border-bottom:1px solid rgba(150,180,255,.13)}
+.wgf-i svg{flex:none}
+.wgf-i div{flex:1;min-width:0;text-align:left}
+.wgf-i b{display:block;font-size:21px;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wgf-i small{display:block;font-size:15px;line-height:1.15;color:#9fb2d6}
+.wgf-i.no b{color:#6c7a96}
+`;
+function buildDom() {
+  const st = document.createElement('style'); st.id = 'wgf-css'; st.textContent = CSS; document.head.append(st);
+  const r = F.root = document.createElement('div'); r.id = 'wgf-root';
+  r.innerHTML = '<div id="wgf-tap" aria-label="Tap to fish"></div><div id="wgf-hud" role="status"><b id="wgf-msg"></b><small id="wgf-sub"></small><div id="wgf-bar"><i id="wgf-fill"></i><i id="wgf-zone"></i><i id="wgf-zone2"></i></div><div id="wgf-trk"><i>🐟</i><em>🎣</em></div>'
+    + '<div id="wgf-card"><b></b><span class="nw"></span><small></small><p></p></div><div id="wgf-row"><button id="wgf-logb" type="button">📖 Log</button><span class="sp"></span><button id="wgf-again" type="button">Cast again</button><button id="wgf-done" type="button">Done</button></div></div>'
+    + '<div id="wgf-log" role="dialog" aria-label="Catch log"><div id="wgf-lh"><b>Catch log</b><button id="wgf-lx" type="button">Close</button></div><div id="wgf-lsub"></div><div id="wgf-ll"></div></div>';
+  document.body.append(r);
+  const $ = id => r.querySelector('#' + id);
+  F.zone2 = $('wgf-zone2'); F.hud = $('wgf-hud'); F.msg = $('wgf-msg'); F.sub = $('wgf-sub'); F.fill = $('wgf-fill'); F.fish2 = $('wgf-trk').firstChild; F.log = $('wgf-log');
+  F.card = $('wgf-card'); F.cardN = F.card.querySelector('b'); F.cardNew = F.card.querySelector('.nw'); F.cardS = F.card.querySelector('small'); F.cardB = F.card.querySelector('p');
+  F.again = $('wgf-again'); F.logB = $('wgf-logb'); F.spc = r.querySelector('#wgf-row .sp');
+  const tap = $('wgf-tap'); tap.addEventListener('pointerdown', press); for (const k of ['pointerup', 'pointercancel']) tap.addEventListener(k, release);
+  tap.addEventListener('contextmenu', e => e.preventDefault());
+  const btn = (el, f) => { el.addEventListener('pointerdown', e => e.stopPropagation()); el.addEventListener('click', e => { e.stopPropagation(); f(); }); };
+  btn($('wgf-done'), () => { W.sfx('tap', 0.4, 1.1); end(); });
+  btn(F.again, () => { W.sfx('tap', 0.4, 1.2); set('aim'); });
+  btn(F.logB, () => { W.sfx('page', 0.4, 1.1); logDraw(); F.log.classList.add('on'); });
+  btn($('wgf-lx'), () => { W.sfx('tap', 0.4, 1.1); F.log.classList.remove('on'); });
+}
+function fishSvg(col) { return '<svg viewBox="0 0 44 22" width="44" height="22" aria-hidden="true"><path d="M3 11 Q15 1 29 7 L41 2 L37 11 L41 20 L29 15 Q15 21 3 11Z" fill="' + col + '"/><circle cx="9" cy="9.5" r="1.7" fill="#0a0d14"/></svg>'; }
+function logDraw() {
+  const S = W.save.fish || {}, L = S.log || {}, inv = S.inv || {}, got = FISH.filter(f => L[f.k]).length, bag = Object.values(inv).reduce((a, b) => a + (b > 0 ? b : 0), 0);
+  F.log.querySelector('#wgf-lh b').textContent = 'Catch log · ' + got + '/' + FISH.length;
+  F.log.querySelector('#wgf-lsub').textContent = bag ? bag + ' fish in your bag: treats that help you tame' : 'Fish are treats that help you tame wild pets';
+  F.log.querySelector('#wgf-ll').innerHTML = FISH.map(f => { const e = L[f.k], R = RAR[f.r], hx = '#' + f.c.toString(16).padStart(6, '0');
+    return e ? '<div class="wgf-i">' + fishSvg(hx) + '<div><b style="color:' + R.c + '">' + f.n + '</b><small>' + f.r + ' · caught ' + e.n + ' · best ' + e.big + ' cm' + (inv[f.k] ? ' · bag ' + inv[f.k] : '') + '</small></div></div>'
+      : '<div class="wgf-i no">' + fishSvg('#232c40') + '<div><b>???</b><small>' + f.r + ' · ' + f.tip + '</small></div></div>'; }).join('');
+}
+
+function dispose() {
+  if (!F.g) return;
+  if (F.g.parent) F.g.parent.remove(F.g);
+  F.g.traverse(o => { if (o.geometry && o.geometry !== F.ringG) o.geometry.dispose(); if (o.material) o.material.dispose(); });
+  if (F.ringG) F.ringG.dispose(); if (F.dotT) F.dotT.dispose();
+  F.g = F.rod = F.tipP = F.tip = F.line = F.bob = F.spl = F.fishG = F.fish = F.ringG = F.dotT = null; F.rips = []; F.cP = null; F.ck = 0;
+}

@@ -1,0 +1,50 @@
+/* Neon look: same layout and font, dark glass panels with glow instead of brown paper. */
+:root{--ink:#f4f1ff;--ink2:#b9add9;--glass:linear-gradient(180deg,rgba(58,34,110,.92),rgba(22,15,48,.94));--edge:rgba(160,120,255,.55)}
+.paper{color:var(--ink)}
+.paper::before{background:var(--glass);border:1.5px solid var(--edge);border-radius:20px;box-shadow:0 0 22px rgba(130,90,255,.35),inset 0 1px 0 rgba(255,255,255,.18);filter:none}
+.tab.paper{padding:16px 16px 16px}
+.tab h2{color:#fff;text-shadow:0 0 12px #9a6bff}
+.sub{color:var(--ink2)}
+/* currency + buttons at the top */
+.strip{color:#fff}
+.strip::before{background:rgba(255,255,255,.1);border:1.5px solid rgba(255,255,255,.28);border-radius:20px;inset:0;box-shadow:0 0 10px rgba(120,90,255,.3);filter:none}
+#pause,#mute{background:radial-gradient(circle,rgba(40,28,80,.95) 60%,rgba(70,225,240,.45));border:2px solid rgba(70,225,240,.75);border-radius:50%;width:46px;height:46px;padding:0;box-shadow:0 0 12px rgba(70,225,240,.55)}
+#mute{top:78px}
+/* level text */
+#l-level{color:#fff;text-shadow:0 0 14px #9a6bff,0 2px 0 #0d0c1c}
+/* PLAY: glowing pill instead of the scroll */
+#play{background:linear-gradient(180deg,#ffe98a,#ff9d2e);border-radius:22px;aspect-ratio:auto;height:74px;color:#2a1600;box-shadow:0 6px 0 #a85a00,0 0 30px rgba(255,180,70,.75);animation:neonPlay 1.8s ease-in-out infinite}
+#play::before{display:none}
+@keyframes neonPlay{0%,100%{box-shadow:0 6px 0 #a85a00,0 0 22px rgba(255,180,70,.55)}50%{box-shadow:0 6px 0 #a85a00,0 0 40px rgba(255,200,90,.95)}}
+/* upgrade cards */
+.upc{background:linear-gradient(180deg,rgba(64,40,120,.95),rgba(26,18,56,.95));border:1.5px solid rgba(88,217,255,.7);border-radius:14px;color:#fff;box-shadow:0 0 12px rgba(80,180,255,.45)}
+.upc small,.upc em{color:var(--ink2)}
+.upc .bar{background:rgba(255,255,255,.14)}.upc .bar i{background:linear-gradient(90deg,#58d9ff,#c6f4ff);box-shadow:0 0 8px #58d9ff}
+.upc span{background:linear-gradient(180deg,#ffe98a,#ff9d2e);color:#2a1600;border-radius:9px;box-shadow:0 2px 0 #a85a00}
+.upc:disabled span{background:rgba(255,255,255,.12);color:var(--ink2);box-shadow:none}
+.upc.max{border-color:#ffd76a;box-shadow:0 0 16px rgba(255,200,90,.8)}.upc.max .bar i{background:linear-gradient(90deg,#ffb52e,#ffe98a)}
+/* hunter / outfit / seal / demon cards */
+.card img{border:2px solid rgba(88,217,255,.6);border-radius:12px;background:#1a1236;box-shadow:0 0 10px rgba(80,180,255,.35)}
+.card span{color:var(--ink2)}
+.card.on img{outline:0;border-color:#fff;box-shadow:0 0 16px #58d9ff,0 0 4px #fff}
+.card.locked img{filter:grayscale(1) brightness(.35);border-color:#3a3558;box-shadow:none}
+.up{border-bottom:1px solid rgba(255,255,255,.12)}
+button{background:linear-gradient(180deg,#9df3ff,#2bb4ff);color:#001a2e;border:0;border-radius:14px;box-shadow:0 4px 0 #0a5e9c,0 0 14px rgba(80,200,255,.5)}
+/* bottom nav: dark tabs, glowing when picked */
+#beam{display:none}
+#nav{margin-top:6px;gap:6px;padding:0 10px 10px}
+#nav button{background:rgba(20,14,44,.88);border:1.5px solid rgba(255,255,255,.18);border-radius:16px;height:70px;padding:8px 0 4px;color:#cfc6ee;box-shadow:none}
+#nav button[aria-selected="true"]{filter:none;color:#fff;border-color:#58d9ff;background:linear-gradient(180deg,rgba(60,40,130,.95),rgba(24,16,60,.95));box-shadow:0 0 16px rgba(88,217,255,.7)}
+/* in-run chips */
+.chip{background:rgba(20,14,44,.85);color:#fff;border:1.5px solid rgba(88,217,255,.6);border-radius:12px;box-shadow:0 0 8px rgba(80,180,255,.4)}
+/* win screen */
+#end.win{background:radial-gradient(circle at 50% 38%,rgba(150,100,255,.45),rgba(10,8,24,.92) 62%)}
+#end-stamp span{color:#ffe98a;border-color:#ffd76a;background:rgba(40,24,80,.95);text-shadow:0 0 12px #ff9d2e;box-shadow:0 0 22px rgba(255,200,90,.7)}
+#end-stars i{background:#fff;opacity:.15}
+#end-stars i.on{background:linear-gradient(180deg,#ffe98a,#ff9d2e);filter:drop-shadow(0 0 8px #ffb52e)}
+#end-rows{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:10px 14px;box-sizing:border-box}
+#end-rows b{color:#ffe98a;text-shadow:0 0 10px rgba(255,180,70,.6)}
+#end-loot{border:1.5px solid #ffd76a;background:rgba(255,215,106,.08);box-shadow:0 0 18px rgba(255,200,90,.5)}
+#end-loot small{color:var(--ink2)}
+.panel button.ghost{background:transparent;color:#fff;border:1.5px solid rgba(255,255,255,.4);box-shadow:none}
+#nav button img{filter:invert(1) brightness(.85)}#nav button[aria-selected="true"] img{filter:invert(1) drop-shadow(0 0 6px #58d9ff)}
